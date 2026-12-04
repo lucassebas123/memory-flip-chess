@@ -4,6 +4,7 @@
 // y el despacho tipado de mensajes ClientMessage <-> ServerMessage.
 // ==============================================================================
 
+import { env } from '$env/dynamic/public';
 import PartySocket from 'partysocket';
 import type { ClientMessage, ServerMessage } from '@memory-flip-chess/shared';
 
@@ -21,7 +22,7 @@ export interface RoomSocketCallbacks {
 
 /** Obtiene el host de PartyKit desde variables públicas o usa el servidor local por defecto */
 function resolvePartyHost(): string {
-  const configured = import.meta.env.PUBLIC_PARTYKIT_HOST as string | undefined;
+  const configured = env.PUBLIC_PARTYKIT_HOST;
   return configured && configured.trim().length > 0 ? configured.trim() : '127.0.0.1:1999';
 }
 
