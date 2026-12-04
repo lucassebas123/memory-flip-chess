@@ -1,0 +1,234 @@
+/* ============================================================================
+   ESTILOS GLOBALES, ANIMACIONES 3D POR GPU Y EFECTOS VISUALES POR RESET
+   Todas las transiciones se aceleran por hardware (transform / opacity) para
+   mantener 60 FPS constantes en dispositivos móviles y de escritorio.
+   ============================================================================ */
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    min-height: 100dvh;
+    overscroll-behavior: none;
+  }
+}
+
+/* --- Perspectiva y giro 3D de fichas con simulación física de ventosa --- */
+.tile-perspective {
+  perspective: 900px;
+}
+
+.tile-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease;
+  will-change: transform;
+}
+
+/* Estado revelado: eleva brevemente la ficha en eje Z simulando la succión y gira 180° */
+.tile-inner.is-flipped {
+  transform: translateY(-4px) scale(1.06) rotateY(180deg);
+}
+
+/* Estado capturado: se eleva y reduce suavemente antes de viajar a la ranura lateral */
+.tile-inner.is-captured {
+  transform: scale(0.35) rotateY(180deg);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 360ms ease-in, opacity 320ms ease-in;
+}
+
+.tile-face {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tile-face-front {
+  transform: rotateY(180deg);
+}
+
+/* Animación de pulso suave al presionar la sopapa sobre una ficha oculta */
+@keyframes suctionPop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(0.88);
+  }
+  100% {
+    transform: scale(1.06);
+  }
+}
+
+.suction-press:active:not(:disabled) .tile-inner:not(.is-flipped) {
+  animation: suctionPop 180ms ease-out;
+}
+
+/* --- Efectos diferenciados por Tier de Reset (0 = Aspirante .. 10+ = Mítico) --- */
+.fx-base:hover:not(:disabled) .tile-face-back {
+  box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.55);
+}
+
+.fx-bronze-rim:hover:not(:disabled) .tile-face-back {
+  box-shadow: 0 0 14px rgba(217, 119, 6, 0.75), inset 0 0 0 2px #f59e0b;
+}
+
+.fx-silver-trail:hover:not(:disabled) .tile-face-back,
+.fx-silver-trail .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 16px rgba(226, 232, 240, 0.8), inset 0 0 0 2px #ffffff;
+}
+
+.fx-gold-sparks:hover:not(:disabled) .tile-face-back,
+.fx-gold-sparks .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 18px rgba(250, 204, 21, 0.85), inset 0 0 0 2px #fde047;
+}
+
+.fx-platinum-halo:hover:not(:disabled) .tile-face-back,
+.fx-platinum-halo .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 20px rgba(45, 212, 191, 0.9), 0 0 0 2px #5eead4;
+}
+
+.fx-emerald-wave:hover:not(:disabled) .tile-face-back,
+.fx-emerald-wave .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 20px rgba(16, 185, 129, 0.9), inset 0 0 0 2px #34d399;
+}
+
+.fx-sapphire-arc:hover:not(:disabled) .tile-face-back,
+.fx-sapphire-arc .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 20px rgba(59, 130, 246, 0.95), inset 0 0 0 2px #60a5fa;
+}
+
+.fx-ruby-pulse:hover:not(:disabled) .tile-face-back,
+.fx-ruby-pulse .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 22px rgba(244, 63, 94, 0.95), inset 0 0 0 2px #fb7185;
+}
+
+.fx-amethyst-aura:hover:not(:disabled) .tile-face-back,
+.fx-amethyst-aura .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 22px rgba(168, 85, 247, 0.95), inset 0 0 0 2px #c084fc;
+}
+
+.fx-obsidian-magma:hover:not(:disabled) .tile-face-back,
+.fx-obsidian-magma .tile-inner.is-flipped .tile-face-front {
+  box-shadow: 0 0 22px rgba(249, 115, 22, 0.95), inset 0 0 0 2px #fb923c;
+}
+
+@keyframes mythicGlow {
+  0%, 100% {
+    box-shadow: 0 0 22px rgba(236, 72, 153, 0.95), inset 0 0 0 2px #f472b6;
+  }
+  33% {
+    box-shadow: 0 0 22px rgba(250, 204, 21, 0.95), inset 0 0 0 2px #fde047;
+  }
+  66% {
+    box-shadow: 0 0 22px rgba(34, 211, 238, 0.95), inset 0 0 0 2px #67e8f9;
+  }
+}
+
+.fx-mythic-prism:hover:not(:disabled) .tile-face-back,
+.fx-mythic-prism .tile-inner.is-flipped .tile-face-front {
+  animation: mythicGlow 2.4s linear infinite;
+}
+
+/* Pulso del borde octogonal en el tablero para resaltar el turno activo */
+.board-shell {
+  clip-path: polygon(
+    22% 0%, 78% 0%,
+    100% 22%, 100% 78%,
+    78% 100%, 22% 100%,
+    0% 78%, 0% 22%
+  );
+}
+
+/* ============================================================================
+   EXTENSIONES ETAPA 4: PARTÍCULAS GPU, ONDA DE COMBO, SHAKE Y PULIDO TÁCTIL
+   ============================================================================ */
+
+/* Elimina el retardo de 300ms por doble toque en navegadores móviles */
+.touch-tile {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Sacudida táctil sutil cuando se produce un fallo de par */
+@keyframes tileMismatchShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-4px); }
+  40% { transform: translateX(4px); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(3px); }
+}
+
+.animate-mismatch-shake {
+  animation: tileMismatchShake 320ms ease-in-out;
+}
+
+/* Explosión radial de partículas al acertar un par */
+@keyframes particleFly {
+  0% {
+    transform: translate(-50%, -50%) translate(0, 0) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -50%) translate(var(--tx), var(--ty)) scale(0.15);
+    opacity: 0;
+  }
+}
+
+.match-particle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  border-radius: 9999px;
+  animation: particleFly 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Onda expansiva en el tablero (destacada en Esmeralda / Combos / Mítico) */
+@keyframes boardShockwave {
+  0% {
+    transform: translate(-50%, -50%) scale(0.2);
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.45);
+    opacity: 0;
+  }
+}
+
+.match-shockwave {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 65%;
+  height: 65%;
+  border-radius: 9999px;
+  border-width: 3px;
+  animation: boardShockwave 580ms ease-out forwards;
+  will-change: transform, opacity;
+}
+
+/* Pulso carmesí ambiental del tablero durante el turno de un jugador Rubí (Reset 7) */
+@keyframes rubyBoardPulse {
+  0%, 100% {
+    box-shadow: inset 0 0 42px rgba(244, 63, 94, 0.18), 0 0 28px rgba(244, 63, 94, 0.25);
+  }
+  50% {
+    box-shadow: inset 0 0 58px rgba(244, 63, 94, 0.36), 0 0 42px rgba(244, 63, 94, 0.45);
+  }
+}
+
+.board-ruby-active {
+  animation: rubyBoardPulse 2s ease-in-out infinite;
+}

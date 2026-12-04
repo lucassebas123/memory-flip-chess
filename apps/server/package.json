@@ -1,0 +1,20 @@
+{
+  "name": "@memory-flip-chess/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "partykit dev",
+    "deploy": "partykit deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@memory-flip-chess/shared": "*",
+    "@supabase/supabase-js": "^2.46.1",
+    "partykit": "^0.0.111",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

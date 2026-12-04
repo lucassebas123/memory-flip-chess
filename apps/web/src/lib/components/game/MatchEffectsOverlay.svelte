@@ -1,0 +1,97 @@
+<script lang="ts">
+  // ============================================================================
+  // CAPA VISUAL DE PARTÍCULAS Y ONDA EXPANSIVA AL ACERTAR PARES
+  // Se dispara mediante `effectSeq` usando únicamente transform/opacity por GPU.
+  // Adapta el color y la intensidad al fruto acertado y al Tier de Reset activo.
+  // ============================================================================
+  import { FRUITS_CLASSIC_DECK } from '@memory-flip-chess/shared';
+  import type { EngineEffect } from '@memory-flip-chess/shared';
+
+  interface Props {
+    lastEffect: EngineEffect | null;
+    effectSeq: number;
+    resetColorHex: string;
+    resetCount: number;
+  }
+
+  let { lastEffect, effectSeq, resetColorHex, resetCount }: Props = $props();
+
+  interface ParticleSpec {
+    id: number;
+    tx: string;
+    ty: string;
+    sizePx: number;
+    color: string;
+  }
+
+  let burstId = $state(0);
+  let particles = $state<ParticleSpec[]>([]);
+  let showShockwave = $state(false);
+  let shockwaveColor = $state('#facc15');
+  let clearTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const MYTHIC_PALETTE = ['#ec4899', '#facc15', '#22d3ee', '#a855f7', '#34d399'];
+
+  $effect(() => {
+    // Escucha el contador incremental para re-disparar ante aciertos consecutivos
+    const seq = effectSeq;
+    if (seq === 0 || !lastEffect || lastEffect.type !== 'PAIR_MATCHED') return;
+
+    const fruitColor =
+      FRUITS_CLASSIC_DECK.items.find((i) => i.itemCode === lastEffect.itemCode)?.accentColor ??
+      resetColorHex;
+
+    const isMythic = resetCount >= 10;
+    const particleCount = isMythic ? 24 : lastEffect.comboStreak >= 2 ? 18 : 12;
+
+    const generated: ParticleSpec[] = [];
+    for (let i = 0; i < particleCount; i += 1) {
+      const angle = (Math.PI * 2 * i) / particleCount + (Math.random() * 0.25 - 0.125);
+      const distance = 68 + Math.random() * 96;
+      const color = isMythic
+        ? MYTHIC_PALETTE[i % MYTHIC_PALETTE.length] ?? '#ec4899'
+        : i % 2 === 0
+          ? fruitColor
+          : resetColorHex;
+
+      generated.push({
+        id: i,
+        tx: `${Math.round(Math.cos(angle) * distance)}px`,
+        ty: `${Math.round(Math.sin(angle) * distance)}px`,
+        sizePx: 6 + Math.round(Math.random() * 6),
+        color
+      });
+    }
+
+    burstId += 1;
+    particles = generated;
+    showShockwave = lastEffect.comboStreak >= 2 || resetCount >= 5 || lastEffect.stolenFromOpponent;
+    shockwaveColor = lastEffect.stolenFromOpponent ? '#f43f5e' : resetColorHex;
+
+    if (clearTimer) clearTimeout(clearTimer);
+    clearTimer = setTimeout(() => {
+      particles = [];
+      showShockwave = false;
+    }, 680);
+  });
+</script>
+
+{#if particles.length > 0 || showShockwave}
+  {#key burstId}
+    <div class="pointer-events-none absolute inset-0 z-20 overflow-hidden rounded-full">
+      {#if showShockwave}
+        <div
+          class="match-shockwave"
+          style="border-color: {shockwaveColor}; box-shadow: 0 0 24px {shockwaveColor};"
+        ></div>
+      {/if}
+
+      {#each particles as p (p.id)}
+        <span
+          class="match-particle"
+          style="--tx: {p.tx}; --ty: {p.ty}; width: {p.sizePx}px; height: {p.sizePx}px; background-color: {p.color}; box-shadow: 0 0 10px {p.color};"
+        ></span>
+      {/each}
+    </div>
+  {/key}
+{/if}

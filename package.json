@@ -1,0 +1,20 @@
+{
+  "name": "memory-flip-chess-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:web": "npm run dev --workspace=@memory-flip-chess/web",
+    "dev:server": "npm run dev --workspace=@memory-flip-chess/server",
+    "test:shared": "npm run test --workspace=@memory-flip-chess/shared",
+    "test:shared:watch": "npm run test:watch --workspace=@memory-flip-chess/shared",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
