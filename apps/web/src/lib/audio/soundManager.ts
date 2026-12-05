@@ -1,8 +1,7 @@
 // ==============================================================================
-// MOTOR DE AUDIO EN TIEMPO REAL CON HOWLER.JS + RETROALIMENTACIÓN HÁPTICA
-// Precarga un único Audio Sprite para reproducir efectos con latencia cero,
-// respeta el ajuste de silencio del usuario y dispara el sonido exclusivo Mítico
-// cuando un jugador con Reset 10+ acierta un par.
+// MOTOR DE AUDIO EN TIEMPO REAL CON HOWLER.JS + PITCH DINÁMICO + HÁPTICA
+// Precarga un único Audio Sprite con latencia cero, aplica micro-variación
+// tonal al voltear medallones y escala el pitch progresivamente con el combo.
 // ==============================================================================
 
 import { browser } from '$app/environment';
@@ -33,44 +32,56 @@ class SoundManager {
       src: [SFX_SPRITE_URL],
       sprite: SFX_SPRITE_MAP,
       preload: true,
-      volume: 0.72
+      volume: 0.74
     });
   }
 
-  /** Reproduce un efecto concreto del sprite si el audio no está silenciado */
-  public play(key: SoundEffectKey): void {
+  /** Reproduce un efecto concreto del sprite con pitch opcional */
+  public play(key: SoundEffectKey, rate?: number): void {
     if (!browser) return;
     if (!this.initialized) this.init();
     if (this.isMuted || !this.sprite) return;
-    this.sprite.play(key);
+
+    const soundId = this.sprite.play(key);
+    if (typeof rate === 'number') {
+      this.sprite.rate(rate, soundId);
+    } else if (key === 'flip') {
+      const organicRate = 0.96 + Math.random() * 0.08;
+      this.sprite.rate(organicRate, soundId);
+    }
   }
 
   /**
-   * Reproduce el efecto de acierto adecuado según el nivel de Reset y racha:
-   * - Reset >= 10 (Mítico): acorde prismático exclusivo.
-   * - Combo >= 2: arpegio ascendente de racha.
-   * - Normal: timbre limpio de acierto.
+   * Reproduce el efecto de acierto adecuado según Reset y racha de combo,
+   * elevando el pitch progresivamente al encadenar pares consecutivos.
    */
-  public playMatchFeedback(resetCount: number, comboStreak: number, stolenFromOpponent: boolean): void {
+  public playMatchFeedback(
+    resetCount: number,
+    comboStreak: number,
+    stolenFromOpponent: boolean
+  ): void {
+    const comboBoost = Math.min(0.32, Math.max(0, comboStreak - 1) * 0.065);
+    const dynamicRate = 1 + comboBoost;
+
     if (stolenFromOpponent) {
-      this.play('steal');
+      this.play('steal', Math.min(1.22, dynamicRate));
       this.vibrate([35, 30, 55]);
       return;
     }
 
     if (resetCount >= 10) {
-      this.play('mythicMatch');
+      this.play('mythicMatch', Math.min(1.28, dynamicRate));
       this.vibrate([25, 20, 40]);
       return;
     }
 
     if (comboStreak >= 2) {
-      this.play('combo');
+      this.play('combo', dynamicRate);
       this.vibrate([20, 20, 30]);
       return;
     }
 
-    this.play('match');
+    this.play('match', 1.0);
     this.vibrate(22);
   }
 
