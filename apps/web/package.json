@@ -12,6 +12,7 @@
   "dependencies": {
     "@memory-flip-chess/shared": "*",
     "@supabase/supabase-js": "^2.120.0",
+    "@vercel/analytics": "^2.0.1",
     "howler": "^2.2.4",
     "partysocket": "^1.0.2",
     "zod": "^4.6.7"
