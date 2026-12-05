@@ -24,7 +24,7 @@ export function getCryptoRandomInt(maxExclusive: number): number {
   const buffer = new Uint32Array(1);
 
   while (true) {
-    globalThis.crypto.getRandomValues(buffer);
+    crypto.getRandomValues(buffer);
     const value = buffer[0];
     if (value !== undefined && value <= unbiasedLimit) {
       return value % maxExclusive;

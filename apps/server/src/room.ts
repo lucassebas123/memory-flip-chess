@@ -50,7 +50,7 @@ interface ConnectionMeta {
 
 export class MemoryRoom extends Server<WorkerEnv> {
   // Desactivamos hibernación durante partidas activas para mantener relojes exactos
-  static options = { hibernate: false };
+  static override options = { hibernate: false };
 
   private gameState: InternalGameState | null = null;
   private readonly connections = new Map<string, ConnectionMeta>();
