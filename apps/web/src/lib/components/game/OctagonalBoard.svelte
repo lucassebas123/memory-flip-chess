@@ -1,6 +1,6 @@
 <script lang="ts">
   // ============================================================================
-  // TABLERO OCTOGONAL CON VISTA 3D ARCANA (POR DEFECTO) Y MODO 2D CLÁSICO
+  // TABLERO OCTOGONAL CON HUD ARCANO GLASSMORPHISM Y ESCENA 3D REACTIVA A COMBOS
   // ============================================================================
   import { onDestroy, onMount } from 'svelte';
   import { browser } from '$app/environment';
@@ -60,6 +60,7 @@
   const leftPlayer = $derived(gameState.players.LEFT);
   const rightPlayer = $derived(gameState.players.RIGHT);
   const activePlayer = $derived(gameState.players[gameState.activeSide]);
+  const activeCombo = $derived(activePlayer?.currentCombo ?? 0);
 
   const leftPres = $derived(
     resolvePlayerPresentation(
@@ -127,79 +128,131 @@
   let nowTick = $state(Date.now());
   const clockInterval = setInterval(() => {
     nowTick = Date.now();
-  }, 100);
+  }, 80);
   onDestroy(() => clearInterval(clockInterval));
+
+  let lastDeadlineAt = 0;
+  let turnDurationSec = $state(10);
+
+  $effect(() => {
+    const deadline = gameState.turnDeadlineAt;
+    if (typeof deadline === 'number' && deadline !== lastDeadlineAt) {
+      lastDeadlineAt = deadline;
+      const initial = (deadline - Date.now()) / 1000;
+      turnDurationSec = Math.max(1, Math.min(60, initial));
+    }
+  });
 
   const remainingSeconds = $derived.by(() => {
     if (!gameState.turnDeadlineAt) return null;
     return Math.max(0, (gameState.turnDeadlineAt - nowTick) / 1000);
   });
 
+  const showTimer = $derived(
+    remainingSeconds !== null &&
+      (gameState.phase === 'WAITING_FIRST_FLIP' || gameState.phase === 'WAITING_SECOND_FLIP')
+  );
+
+  const timerProgressPct = $derived.by(() => {
+    if (!showTimer || remainingSeconds === null) return 0;
+    return Math.max(0, Math.min(100, (remainingSeconds / Math.max(1, turnDurationSec)) * 100));
+  });
+
+  const isLowTime = $derived(showTimer && remainingSeconds !== null && remainingSeconds <= 1.8);
   const maxCols = $derived(gameState.boardSize === 54 ? 9 : 8);
   const isRubyActive = $derived((activePlayer?.resetCount ?? 0) === 7);
 </script>
 
 <div class="w-full space-y-3">
-  <!-- Barra superior de estado del turno, combos, reloj y selector 3D / 2D -->
-  <div class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-2.5">
-    <div class="flex items-center gap-2.5">
-      <span
-        class="h-2.5 w-2.5 rounded-full animate-pulse"
-        style="background-color: {activePres.resetTier.primaryHex};"
-      ></span>
-      <span class="text-sm font-bold text-slate-100">
-        {#if gameState.phase === 'LOCKED_MEMORIZATION'}
-          {$t('game.memorize')}
-        {:else if gameState.phase === 'PAUSED_DISCONNECT'}
-          {$t('game.paused')}
-        {:else}
-          {$t('game.opponentTurn', { name: activePlayer?.username ?? '' })}
-        {/if}
-      </span>
-
-      {#if (activePlayer?.currentCombo ?? 0) >= 2}
-        <span class="rounded-full bg-amber-500/20 border border-amber-400/60 px-2 py-0.5 text-xs font-black text-amber-300">
-          {$t('game.comboBadge', { count: activePlayer?.currentCombo ?? 0 })}
-        </span>
-      {/if}
-    </div>
-
-    <div class="flex items-center gap-2.5 text-xs font-semibold text-slate-300">
-      {#if lastEffect?.type === 'PAIR_MATCHED' && lastEffect.stolenFromOpponent}
-        <span class="rounded-md bg-rose-500/20 px-2 py-0.5 font-bold text-rose-300">
-          {$t('game.stolenAlert')}
-        </span>
-      {:else if lastEffect?.type === 'TURN_TIMED_OUT'}
-        <span class="rounded-md bg-orange-500/20 px-2 py-0.5 font-bold text-orange-300">
-          {$t('game.timeoutAlert')}
-        </span>
-      {/if}
-
-      {#if remainingSeconds !== null && (gameState.phase === 'WAITING_FIRST_FLIP' || gameState.phase === 'WAITING_SECOND_FLIP')}
+  <!-- HUD superior estilo Arcane Glassmorphism 2026 con barra de reloj fluida -->
+  <div
+    class="relative overflow-hidden rounded-2xl border border-amber-300/25 bg-slate-950/75 px-4 py-3 backdrop-blur-md shadow-[0_12px_35px_rgba(0,0,0,0.45)]"
+    style="box-shadow: 0 10px 30px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,240,200,0.12), 0 0 24px {activePres.resetTier.primaryHex}1e;"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex items-center gap-2.5">
         <span
-          class="rounded-lg border px-2 py-0.5 font-mono text-sm font-black {remainingSeconds <= 1.5
-            ? 'border-rose-500 bg-rose-500/20 text-rose-300 animate-pulse'
-            : 'border-amber-400/50 bg-amber-500/10 text-amber-300'}"
+          class="relative flex h-3 w-3 items-center justify-center"
+          aria-hidden="true"
         >
-          ⏱ {remainingSeconds.toFixed(1)}s
+          <span
+            class="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75"
+            style="background-color: {activePres.resetTier.primaryHex};"
+          ></span>
+          <span
+            class="relative inline-flex h-2.5 w-2.5 rounded-full"
+            style="background-color: {activePres.resetTier.primaryHex};"
+          ></span>
         </span>
-      {/if}
 
-      <span class="font-mono text-slate-400">
-        {$t('game.pairsLeft', { count: pairsRemaining })}
-      </span>
+        <span class="text-sm font-extrabold tracking-wide text-amber-50">
+          {#if gameState.phase === 'LOCKED_MEMORIZATION'}
+            {$t('game.memorize')}
+          {:else if gameState.phase === 'PAUSED_DISCONNECT'}
+            {$t('game.paused')}
+          {:else}
+            {$t('game.opponentTurn', { name: activePlayer?.username ?? '' })}
+          {/if}
+        </span>
 
-      <button
-        type="button"
-        onclick={toggleViewMode}
-        class="rounded-lg border px-2.5 py-1 text-[11px] font-bold tracking-wide transition-colors {viewMode === '3d'
-          ? 'border-amber-400/60 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-          : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white'}"
-        title="Cambiar entre tablero 3D Arcano y vista 2D clásica"
-      >
-        {viewMode === '3d' ? '✨ 3D Arcano' : '⊞ 2D Clásico'}
-      </button>
+        {#if activeCombo >= 2}
+          <span
+            class="inline-flex items-center gap-1 rounded-full border border-amber-300/70 bg-gradient-to-r from-amber-500/30 via-yellow-400/25 to-orange-500/30 px-2.5 py-0.5 text-xs font-black tracking-wide text-amber-200 shadow-[0_0_16px_rgba(245,158,11,0.45)] animate-pulse"
+          >
+            ⚡ {$t('game.comboBadge', { count: activeCombo })}
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex items-center gap-2.5 text-xs font-semibold text-slate-200">
+        {#if lastEffect?.type === 'PAIR_MATCHED' && lastEffect.stolenFromOpponent}
+          <span class="rounded-md border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 font-bold text-rose-200">
+            {$t('game.stolenAlert')}
+          </span>
+        {:else if lastEffect?.type === 'TURN_TIMED_OUT'}
+          <span class="rounded-md border border-orange-400/40 bg-orange-500/20 px-2 py-0.5 font-bold text-orange-200">
+            {$t('game.timeoutAlert')}
+          </span>
+        {/if}
+
+        {#if showTimer && remainingSeconds !== null}
+          <span
+            class="rounded-lg border px-2 py-0.5 font-mono text-sm font-black transition-colors {isLowTime
+              ? 'border-rose-400 bg-rose-500/25 text-rose-200 animate-pulse'
+              : 'border-amber-300/45 bg-amber-500/15 text-amber-200'}"
+          >
+            ⏱ {remainingSeconds.toFixed(1)}s
+          </span>
+        {/if}
+
+        <span class="rounded-lg border border-slate-700/70 bg-slate-900/70 px-2 py-0.5 font-mono text-slate-300">
+          {$t('game.pairsLeft', { count: pairsRemaining })}
+        </span>
+
+        <button
+          type="button"
+          onclick={toggleViewMode}
+          class="rounded-lg border px-2.5 py-1 text-[11px] font-bold tracking-wide transition-all {viewMode === '3d'
+            ? 'border-amber-300/60 bg-gradient-to-r from-amber-500/20 to-sky-500/20 text-amber-100 hover:brightness-110'
+            : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white'}"
+          title="Cambiar entre tablero 3D Arcano y vista 2D clásica"
+        >
+          {viewMode === '3d' ? '✨ 3D Arcano' : '⊞ 2D Clásico'}
+        </button>
+      </div>
     </div>
+
+    <!-- Barra de progreso de tiempo integrada al borde inferior del HUD -->
+    {#if showTimer}
+      <div class="absolute inset-x-0 bottom-0 h-1 bg-slate-900/90">
+        <div
+          class="h-full transition-[width] duration-75 ease-linear"
+          style="width: {timerProgressPct}%; background: {isLowTime
+            ? 'linear-gradient(90deg, #fb7185, #f43f5e)'
+            : `linear-gradient(90deg, ${activePres.resetTier.primaryHex}, #fbbf24)`};"
+        ></div>
+      </div>
+    {/if}
   </div>
 
   <!-- Mesa principal: Ranura Izquierda + Tablero Octogonal Central + Ranura Derecha -->
@@ -213,13 +266,16 @@
     />
 
     {#if viewMode === '3d'}
-      <!-- Escenario 3D Arcano con pedestal octogonal y medallones WebGL -->
+      <!-- Escenario 3D Arcano con marco rúnico y VFX de energía -->
       <div
-        class="relative mx-auto w-full max-w-[680px] aspect-[5/4] min-h-[370px] sm:min-h-[460px] rounded-[1.35rem] border border-amber-400/30 shadow-2xl overflow-hidden {isRubyActive
+        class="relative mx-auto w-full max-w-[680px] aspect-[5/4] min-h-[370px] sm:min-h-[460px] rounded-[1.4rem] border border-amber-300/35 shadow-2xl overflow-hidden transition-shadow duration-300 {isRubyActive
           ? 'board-ruby-active'
           : ''}"
-        style="box-shadow: 0 24px 55px rgba(0,0,0,0.6), 0 0 32px {activePres.resetTier.primaryHex}26;"
+        style="box-shadow: 0 26px 60px rgba(0,0,0,0.65), 0 0 {activeCombo >= 2 ? 46 : 30}px {activePres.resetTier.primaryHex}{activeCombo >= 2 ? '48' : '26'};"
       >
+        <!-- Esquinas ornamentales doradas sutiles sin bloquear clics -->
+        <div class="pointer-events-none absolute inset-2 z-10 rounded-[1.05rem] border border-amber-200/15"></div>
+
         <MatchEffectsOverlay
           {lastEffect}
           {effectSeq}
@@ -232,6 +288,7 @@
           activeSide={gameState.activeSide}
           leftColorHex={leftPres.resetTier.primaryHex}
           rightColorHex={rightPres.resetTier.primaryHex}
+          {activeCombo}
           canInteract={canFlipNow}
           onTileClick={onFlipTile}
         />

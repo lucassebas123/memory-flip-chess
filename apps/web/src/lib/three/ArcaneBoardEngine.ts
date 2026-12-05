@@ -1,7 +1,7 @@
 // ==============================================================================
-// MOTOR 3D ARCANO OCTOGONAL (THREE.JS + SPRING PHYSICS + INSTANCED SOCKETS)
-// Pedestal octogonal de piedra rúnica, huecos tallados en 1 draw call,
-// medallones circulares biselados con SVG reales y cristales de prestigio.
+// MOTOR 3D ARCANO OCTOGONAL — FASE 2 (VFX ARCANOS + OBJECT POOLING A 60 FPS)
+// Pedestal octogonal rúnico, medallones SVG, rayos de conexión entre pares,
+// orbes de energía hacia los cristales de turno, ondas de choque y paralaje.
 // ==============================================================================
 
 import * as THREE from 'three';
@@ -33,6 +33,7 @@ export interface ArcaneSyncPayload {
   activeSide: TurnSide3D;
   leftColorHex: string;
   rightColorHex: string;
+  activeCombo: number;
   canInteract: boolean;
 }
 
@@ -50,11 +51,11 @@ interface TileRig {
   baseZ: number;
   status: ArcaneTileStatus;
   faceCacheKey: string;
-  flipProgress: number; // 0 = boca abajo, 1 = boca arriba
+  flipProgress: number;
   flipVelocity: number;
   lift: number;
   liftVelocity: number;
-  captureProgress: number; // 0 = en mesa, 1 = capturada y retirada
+  captureProgress: number;
   isShaking: boolean;
   shakePhase: number;
 }
@@ -68,7 +69,44 @@ interface BurstParticle {
   vz: number;
 }
 
+interface ShockwaveRing {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  maxScale: number;
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+}
+
+interface EnergyArc {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  arcHeight: number;
+  jitter: number;
+  start: THREE.Vector3;
+  end: THREE.Vector3;
+  mainLine: THREE.Line;
+  glowLine: THREE.Line;
+  mainMat: THREE.LineBasicMaterial;
+  glowMat: THREE.LineBasicMaterial;
+}
+
+interface SiphonOrb {
+  active: boolean;
+  life: number;
+  maxLife: number;
+  arcHeight: number;
+  start: THREE.Vector3;
+  end: THREE.Vector3;
+  color: THREE.Color;
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+}
+
 const GOLD_COLOR = new THREE.Color('#f6c95e');
+const WHITE_CORE = new THREE.Color('#ffffff');
+const ARC_SEGMENTS = 18;
 
 export class ArcaneBoardEngine {
   private readonly container: HTMLElement;
@@ -82,6 +120,7 @@ export class ArcaneBoardEngine {
 
   private readonly boardGroup = new THREE.Group();
   private readonly tilesGroup = new THREE.Group();
+  private readonly vfxGroup = new THREE.Group();
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2(-9, -9);
 
@@ -108,6 +147,7 @@ export class ArcaneBoardEngine {
   private tileRigs: TileRig[] = [];
   private clickableMeshes: THREE.Object3D[] = [];
   private sharedTileGeos: THREE.BufferGeometry[] = [];
+  private sharedVfxGeos: THREE.BufferGeometry[] = [];
   private layoutSignature = '';
 
   // Pedestal octogonal y huecos instanciados
@@ -117,20 +157,29 @@ export class ArcaneBoardEngine {
   private socketInstancedMesh: THREE.InstancedMesh | null = null;
   private boardRadius = 5.4;
 
-  // Partículas agrupadas
+  // Pools de VFX (0 asignaciones por frame)
   private readonly ambientPoints: THREE.Points;
-  private readonly ambientCount = 80;
+  private readonly ambientCount = 95;
   private readonly burstPoints: THREE.Points;
-  private readonly burstCount = 130;
+  private readonly burstCount = 180;
   private readonly burstPool: BurstParticle[] = [];
+  private readonly shockwavePool: ShockwaveRing[] = [];
+  private readonly energyArcPool: EnergyArc[] = [];
+  private readonly siphonOrbPool: SiphonOrb[] = [];
+  private readonly tempVec = new THREE.Vector3();
 
-  // Interacción, cámara y DPR adaptativo
+  // Interacción, cámara, combos y DPR adaptativo
   private activeSide: TurnSide3D = 'LEFT';
+  private activeCombo = 0;
   private canInteract = true;
   private hoveredSlotId: number | null = null;
   private pointerDownSlotId: number | null = null;
   private cameraBasePos = new THREE.Vector3(0, 10.5, 5.4);
+  private parallaxTarget = new THREE.Vector2(0, 0);
+  private parallaxCurrent = new THREE.Vector2(0, 0);
   private cameraShakeIntensity = 0;
+  private leftOrbFlare = 0;
+  private rightOrbFlare = 0;
   private rafId: number | null = null;
   private lastTimeMs = 0;
   private elapsedSeconds = 0;
@@ -153,7 +202,7 @@ export class ArcaneBoardEngine {
     });
     this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.14;
+    this.renderer.toneMappingExposure = 1.15;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.style.display = 'block';
@@ -169,15 +218,15 @@ export class ArcaneBoardEngine {
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRT = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     this.scene.environment = this.envRT.texture;
-    this.scene.environmentIntensity = 0.78;
+    this.scene.environmentIntensity = 0.8;
 
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.2, 100);
 
     // Iluminación cálida principal + relleno arcano
-    const hemiLight = new THREE.HemisphereLight('#d6e6ff', '#1b1428', 0.88);
+    const hemiLight = new THREE.HemisphereLight('#d6e6ff', '#1b1428', 0.9);
     this.scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight('#fff2d9', 1.48);
+    const keyLight = new THREE.DirectionalLight('#fff2d9', 1.5);
     keyLight.position.set(4.2, 13.5, 6.2);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
@@ -194,13 +243,13 @@ export class ArcaneBoardEngine {
     this.backTexture = createArcaneMedallionBackTexture(this.maxAnisotropy);
     this.tileRimMaterial = new THREE.MeshStandardMaterial({
       color: '#d4a145',
-      metalness: 0.82,
-      roughness: 0.24
+      metalness: 0.84,
+      roughness: 0.22
     });
     this.tileBackMaterial = new THREE.MeshStandardMaterial({
       map: this.backTexture,
-      roughness: 0.32,
-      metalness: 0.22
+      roughness: 0.3,
+      metalness: 0.24
     });
     this.socketMaterial = new THREE.MeshStandardMaterial({
       color: '#070b15',
@@ -216,20 +265,21 @@ export class ArcaneBoardEngine {
       metalness: 0.25
     });
 
-    // Cristales flotantes laterales que indican el turno y el prestigio
-    const orbGeo = new THREE.OctahedronGeometry(0.32, 0);
+    // Cristales flotantes laterales que indican turno, prestigio y absorben pares
+    const orbGeo = new THREE.OctahedronGeometry(0.34, 0);
+    this.sharedVfxGeos.push(orbGeo);
     this.leftOrbMaterial = new THREE.MeshStandardMaterial({
       color: this.leftColor,
       emissive: this.leftColor,
       emissiveIntensity: 1.85,
-      roughness: 0.15,
+      roughness: 0.14,
       metalness: 0.12
     });
     this.rightOrbMaterial = new THREE.MeshStandardMaterial({
       color: this.rightColor,
       emissive: this.rightColor,
       emissiveIntensity: 1.85,
-      roughness: 0.15,
+      roughness: 0.14,
       metalness: 0.12
     });
     this.leftOrbMesh = new THREE.Mesh(orbGeo, this.leftOrbMaterial);
@@ -240,11 +290,16 @@ export class ArcaneBoardEngine {
     this.boardGroup.add(this.leftOrbMesh, this.rightOrbMesh, this.leftOrbLight, this.rightOrbLight);
     this.scene.add(this.boardGroup);
     this.scene.add(this.tilesGroup);
+    this.scene.add(this.vfxGroup);
 
+    // Inicializar todos los pools de VFX
     this.ambientPoints = this.createAmbientDust();
-    this.scene.add(this.ambientPoints);
+    this.vfxGroup.add(this.ambientPoints);
     this.burstPoints = this.createBurstPool();
-    this.scene.add(this.burstPoints);
+    this.vfxGroup.add(this.burstPoints);
+    this.initShockwavePool();
+    this.initEnergyArcPool();
+    this.initSiphonOrbPool();
 
     const dom = this.renderer.domElement;
     dom.addEventListener('pointermove', this.handlePointerMove);
@@ -260,11 +315,12 @@ export class ArcaneBoardEngine {
     this.rafId = requestAnimationFrame(this.tick);
   }
 
-  /** Sincroniza el tablero octogonal y sus medallones desde Svelte */
+  /** Sincroniza el tablero octogonal, medallones y disparos de VFX desde Svelte */
   public syncState(payload: ArcaneSyncPayload): void {
     if (this.isDisposed) return;
 
     this.activeSide = payload.activeSide;
+    this.activeCombo = Math.max(0, payload.activeCombo);
     this.canInteract = payload.canInteract;
 
     this.leftColor.set(payload.leftColorHex || '#38bdf8');
@@ -286,6 +342,9 @@ export class ArcaneBoardEngine {
       this.rebuildOctagonalLayout(payload.tiles);
     }
 
+    const newlyCapturedRigs: TileRig[] = [];
+    const turnTint = payload.activeSide === 'LEFT' ? this.leftColor : this.rightColor;
+
     for (let i = 0; i < payload.tiles.length; i++) {
       const data = payload.tiles[i];
       const rig = this.tileRigs[i];
@@ -296,13 +355,11 @@ export class ArcaneBoardEngine {
       rig.isShaking = data.isShaking;
 
       if (isFreshLayout) {
-        // Al cargar a mitad de una partida (o al alternar 2D -> 3D), ubicar sin repetir animaciones viejas
         rig.flipProgress = data.status === 'HIDDEN' ? 0 : 1;
         rig.captureProgress = data.status === 'CAPTURED' ? 1 : 0;
         rig.group.visible = data.status !== 'CAPTURED';
       } else {
         if (prevStatus === 'CAPTURED' && data.status === 'HIDDEN') {
-          // Nueva partida / revancha: los medallones caen suavemente en sus huecos
           rig.captureProgress = 0;
           rig.flipProgress = 0;
           rig.flipVelocity = 0;
@@ -310,17 +367,14 @@ export class ArcaneBoardEngine {
           rig.liftVelocity = 0;
           rig.group.visible = true;
         } else if (prevStatus === 'HIDDEN' && data.status === 'REVEALED_TEMP') {
-          rig.liftVelocity = 3.4;
+          rig.liftVelocity = 3.5;
+          this.spawnShockwave(rig.baseX, 0.04, rig.baseZ, turnTint, 1.55, 0.34);
         } else if (prevStatus !== 'CAPTURED' && data.status === 'CAPTURED') {
-          // Captura exitosa: explosión de chispas del color del jugador activo + shake
-          rig.liftVelocity = 2.8;
-          this.cameraShakeIntensity = Math.min(0.15, this.cameraShakeIntensity + 0.085);
-          const burstColor = payload.activeSide === 'LEFT' ? this.leftColor : this.rightColor;
-          this.spawnBurst(rig.baseX, 0.35, rig.baseZ, burstColor);
+          rig.liftVelocity = 2.9;
+          newlyCapturedRigs.push(rig);
         }
       }
 
-      // Asignar la textura SVG del anverso apenas se conozca el itemCode
       if (data.itemCode !== null) {
         const key = `${data.itemCode}|${data.svgAssetPath ?? ''}|${data.accentColor}`;
         if (rig.faceCacheKey !== key) {
@@ -332,6 +386,45 @@ export class ArcaneBoardEngine {
             data.accentColor
           );
         }
+      }
+    }
+
+    // Secuencia VFX de captura de par: rayos + ondas + orbes de sifón al cristal
+    if (newlyCapturedRigs.length > 0) {
+      const comboBoost = Math.min(4, Math.max(0, this.activeCombo - 1));
+      const burstAmount = 26 + comboBoost * 8;
+      this.cameraShakeIntensity = Math.min(0.24, this.cameraShakeIntensity + 0.09 + comboBoost * 0.03);
+
+      const targetOrbPos =
+        payload.activeSide === 'LEFT' ? this.leftOrbMesh.position : this.rightOrbMesh.position;
+
+      for (const rig of newlyCapturedRigs) {
+        const origin = new THREE.Vector3(rig.baseX, 0.36, rig.baseZ);
+        this.spawnBurst(rig.baseX, 0.36, rig.baseZ, turnTint, burstAmount);
+        this.spawnShockwave(
+          rig.baseX,
+          0.05,
+          rig.baseZ,
+          comboBoost > 0 ? GOLD_COLOR : turnTint,
+          2.3 + comboBoost * 0.45,
+          0.55
+        );
+        this.spawnSiphonOrb(origin, targetOrbPos, turnTint, 0.48);
+      }
+
+      // Rayo arcano que enlaza ambos medallones capturados
+      const rigA = newlyCapturedRigs[0];
+      const rigB = newlyCapturedRigs[1];
+      if (rigA !== undefined && rigB !== undefined) {
+        const pA = new THREE.Vector3(rigA.baseX, 0.42, rigA.baseZ);
+        const pB = new THREE.Vector3(rigB.baseX, 0.42, rigB.baseZ);
+        const arcColor = comboBoost >= 1 ? GOLD_COLOR : turnTint;
+        this.spawnEnergyArc(pA, pB, arcColor, 0.95 + comboBoost * 0.18, 0.22, 0.56);
+
+        // Rayo secundario desde el punto medio hacia el cristal del jugador
+        const mid = pA.clone().lerp(pB, 0.5);
+        mid.y += 0.65;
+        this.spawnEnergyArc(mid, targetOrbPos, turnTint, 1.15, 0.18, 0.52);
       }
     }
   }
@@ -359,13 +452,14 @@ export class ArcaneBoardEngine {
       if (dist > maxDistFromCenter) maxDistFromCenter = dist;
     }
 
-    // Radio circunscrito del octógono para encerrar cómodamente todas las fichas
-    const apothem = Math.max(maxDistFromCenter + 0.48, Math.max(maxCols, totalRows) * pitch * 0.5 + 0.42);
+    const apothem = Math.max(
+      maxDistFromCenter + 0.48,
+      Math.max(maxCols, totalRows) * pitch * 0.5 + 0.42
+    );
     this.boardRadius = apothem / Math.cos(Math.PI / 8);
 
     this.rebuildOctagonalPedestal(this.boardRadius);
 
-    // Huecos tallados en el tablero usando 1 solo InstancedMesh (1 draw call)
     const socketGeo = new THREE.CylinderGeometry(tileRadius * 1.02, tileRadius * 0.96, 0.03, 24);
     this.socketInstancedMesh = new THREE.InstancedMesh(socketGeo, this.socketMaterial, tiles.length);
     this.socketInstancedMesh.receiveShadow = true;
@@ -380,7 +474,6 @@ export class ArcaneBoardEngine {
     this.socketInstancedMesh.instanceMatrix.needsUpdate = true;
     this.tilesGroup.add(this.socketInstancedMesh);
 
-    // Geometrías compartidas para todos los medallones
     const bodyGeo = new THREE.CylinderGeometry(tileRadius, tileRadius * 1.02, tileHeight, 28);
     const faceGeo = new THREE.CircleGeometry(tileRadius * 0.92, 28);
     const ringGeo = new THREE.RingGeometry(tileRadius * 1.04, tileRadius * 1.18, 32);
@@ -402,17 +495,14 @@ export class ArcaneBoardEngine {
       bodyMesh.receiveShadow = true;
       bodyMesh.userData['slotId'] = t.slotId;
 
-      // Dorso arcano (visible en rotation.z = 0)
       const backMesh = new THREE.Mesh(faceGeo, this.tileBackMaterial);
       backMesh.position.set(0, tileHeight * 0.5 + 0.002, 0);
       backMesh.rotation.set(-Math.PI / 2, 0, 0);
 
-      // Anverso SVG (orientado exactamente derecho al girar rotation.z = Math.PI)
       const frontMesh = new THREE.Mesh(faceGeo, defaultFaceMat);
       frontMesh.position.set(0, -(tileHeight * 0.5 + 0.002), 0);
       frontMesh.rotation.set(Math.PI / 2, 0, Math.PI);
 
-      // Aro dorado de hover sobre el hueco
       const ringMat = new THREE.MeshBasicMaterial({
         color: GOLD_COLOR,
         transparent: true,
@@ -494,7 +584,6 @@ export class ArcaneBoardEngine {
 
     this.boardGroup.add(this.tableTopMesh, this.tableFrameMesh, this.rimLightMesh);
 
-    // Cristales flotantes en los flancos izquierdo y derecho del octógono
     const orbX = radius * Math.cos(Math.PI / 8) + 0.52;
     this.leftOrbMesh.position.set(-orbX, 0.65, 0);
     this.rightOrbMesh.position.set(orbX, 0.65, 0);
@@ -537,9 +626,9 @@ export class ArcaneBoardEngine {
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const mat = new THREE.PointsMaterial({
       color: '#fae09e',
-      size: 0.095,
+      size: 0.1,
       transparent: true,
-      opacity: 0.5,
+      opacity: 0.52,
       blending: THREE.AdditiveBlending,
       depthWrite: false
     });
@@ -556,39 +645,219 @@ export class ArcaneBoardEngine {
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const mat = new THREE.PointsMaterial({
       color: GOLD_COLOR,
-      size: 0.22,
+      size: 0.23,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.95,
       blending: THREE.AdditiveBlending,
       depthWrite: false
     });
     return new THREE.Points(geo, mat);
   }
 
-  private spawnBurst(x: number, y: number, z: number, tint: THREE.Color): void {
+  private initShockwavePool(): void {
+    const geo = new THREE.RingGeometry(0.32, 0.46, 36);
+    geo.rotateX(-Math.PI / 2);
+    this.sharedVfxGeos.push(geo);
+
+    for (let i = 0; i < 10; i++) {
+      const material = new THREE.MeshBasicMaterial({
+        color: GOLD_COLOR,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.visible = false;
+      this.vfxGroup.add(mesh);
+      this.shockwavePool.push({
+        active: false,
+        life: 0,
+        maxLife: 0.5,
+        maxScale: 2,
+        mesh,
+        material
+      });
+    }
+  }
+
+  private initEnergyArcPool(): void {
+    for (let i = 0; i < 6; i++) {
+      const mainGeo = new THREE.BufferGeometry();
+      mainGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ARC_SEGMENTS * 3), 3));
+      const glowGeo = new THREE.BufferGeometry();
+      glowGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ARC_SEGMENTS * 3), 3));
+      this.sharedVfxGeos.push(mainGeo, glowGeo);
+
+      const mainMat = new THREE.LineBasicMaterial({
+        color: WHITE_CORE,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const glowMat = new THREE.LineBasicMaterial({
+        color: GOLD_COLOR,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+
+      const mainLine = new THREE.Line(mainGeo, mainMat);
+      const glowLine = new THREE.Line(glowGeo, glowMat);
+      mainLine.visible = false;
+      glowLine.visible = false;
+      this.vfxGroup.add(mainLine, glowLine);
+
+      this.energyArcPool.push({
+        active: false,
+        life: 0,
+        maxLife: 0.5,
+        arcHeight: 0.8,
+        jitter: 0.18,
+        start: new THREE.Vector3(),
+        end: new THREE.Vector3(),
+        mainLine,
+        glowLine,
+        mainMat,
+        glowMat
+      });
+    }
+  }
+
+  private initSiphonOrbPool(): void {
+    const orbGeo = new THREE.SphereGeometry(0.12, 10, 10);
+    this.sharedVfxGeos.push(orbGeo);
+
+    for (let i = 0; i < 6; i++) {
+      const material = new THREE.MeshBasicMaterial({
+        color: GOLD_COLOR,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const mesh = new THREE.Mesh(orbGeo, material);
+      mesh.visible = false;
+      this.vfxGroup.add(mesh);
+
+      this.siphonOrbPool.push({
+        active: false,
+        life: 0,
+        maxLife: 0.5,
+        arcHeight: 1.5,
+        start: new THREE.Vector3(),
+        end: new THREE.Vector3(),
+        color: new THREE.Color().copy(GOLD_COLOR),
+        mesh,
+        material
+      });
+    }
+  }
+
+  private spawnBurst(x: number, y: number, z: number, tint: THREE.Color, count = 28): void {
     const mat = this.burstPoints.material;
     if (mat instanceof THREE.PointsMaterial) {
-      mat.color.copy(tint).lerp(GOLD_COLOR, 0.45);
+      mat.color.copy(tint).lerp(GOLD_COLOR, 0.42);
     }
     const posAttr = this.burstPoints.geometry.getAttribute('position');
     if (posAttr instanceof THREE.BufferAttribute === false) return;
 
     let spawned = 0;
-    for (let i = 0; i < this.burstPool.length && spawned < 28; i++) {
+    for (let i = 0; i < this.burstPool.length && spawned < count; i++) {
       const p = this.burstPool[i];
       if (p === undefined || p.active) continue;
       p.active = true;
       p.life = 0;
-      p.maxLife = 0.55 + Math.random() * 0.35;
+      p.maxLife = 0.52 + Math.random() * 0.36;
       const angle = Math.random() * Math.PI * 2;
-      const speed = 1.0 + Math.random() * 2.5;
+      const speed = 1.0 + Math.random() * 2.7;
       p.vx = Math.cos(angle) * speed;
-      p.vy = 2.2 + Math.random() * 2.8;
+      p.vy = 2.1 + Math.random() * 2.9;
       p.vz = Math.sin(angle) * speed;
       posAttr.setXYZ(i, x, y, z);
       spawned += 1;
     }
     posAttr.needsUpdate = true;
+  }
+
+  private spawnShockwave(
+    x: number,
+    y: number,
+    z: number,
+    tint: THREE.Color,
+    maxScale: number,
+    duration: number
+  ): void {
+    for (let i = 0; i < this.shockwavePool.length; i++) {
+      const ring = this.shockwavePool[i];
+      if (ring === undefined || ring.active) continue;
+      ring.active = true;
+      ring.life = 0;
+      ring.maxLife = duration;
+      ring.maxScale = maxScale;
+      ring.material.color.copy(tint);
+      ring.material.opacity = 0.9;
+      ring.mesh.position.set(x, y, z);
+      ring.mesh.scale.setScalar(0.35);
+      ring.mesh.visible = true;
+      return;
+    }
+  }
+
+  private spawnEnergyArc(
+    start: THREE.Vector3,
+    end: THREE.Vector3,
+    tint: THREE.Color,
+    arcHeight: number,
+    jitter: number,
+    duration: number
+  ): void {
+    for (let i = 0; i < this.energyArcPool.length; i++) {
+      const arc = this.energyArcPool[i];
+      if (arc === undefined || arc.active) continue;
+      arc.active = true;
+      arc.life = 0;
+      arc.maxLife = duration;
+      arc.arcHeight = arcHeight;
+      arc.jitter = jitter;
+      arc.start.copy(start);
+      arc.end.copy(end);
+      arc.mainMat.color.copy(WHITE_CORE).lerp(tint, 0.35);
+      arc.glowMat.color.copy(tint);
+      arc.mainMat.opacity = 1;
+      arc.glowMat.opacity = 0.95;
+      arc.mainLine.visible = true;
+      arc.glowLine.visible = true;
+      return;
+    }
+  }
+
+  private spawnSiphonOrb(
+    start: THREE.Vector3,
+    end: THREE.Vector3,
+    tint: THREE.Color,
+    duration: number
+  ): void {
+    for (let i = 0; i < this.siphonOrbPool.length; i++) {
+      const orb = this.siphonOrbPool[i];
+      if (orb === undefined || orb.active) continue;
+      orb.active = true;
+      orb.life = 0;
+      orb.maxLife = duration;
+      orb.arcHeight = 1.45 + Math.random() * 0.45;
+      orb.start.copy(start);
+      orb.end.copy(end);
+      orb.color.copy(tint);
+      orb.material.color.copy(tint).lerp(WHITE_CORE, 0.4);
+      orb.material.opacity = 0.95;
+      orb.mesh.position.copy(start);
+      orb.mesh.scale.setScalar(1);
+      orb.mesh.visible = true;
+      return;
+    }
   }
 
   private fitCameraToBoard(): void {
@@ -606,7 +875,6 @@ export class ArcaneBoardEngine {
     const distX = spanX / (2 * Math.tan(fovRad * 0.5) * Math.max(0.55, aspect));
     const dist = Math.max(distZ, distX, 7.2);
 
-    // Perspectiva cenital inclinada (64°): gran lectura de símbolos + profundidad 3D
     const tilt = THREE.MathUtils.degToRad(64);
     this.cameraBasePos.set(0, Math.sin(tilt) * dist, Math.cos(tilt) * dist);
     this.camera.position.copy(this.cameraBasePos);
@@ -626,6 +894,11 @@ export class ArcaneBoardEngine {
     if (rect.width <= 0 || rect.height <= 0) return;
     this.pointerNdc.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+    // Paralaje sutil estilo 2026 solo en puntero con mouse
+    if (event.pointerType === 'mouse') {
+      this.parallaxTarget.set(this.pointerNdc.x * 0.24, this.pointerNdc.y * 0.14);
+    }
   }
 
   private pickSlotUnderPointer(): number | null {
@@ -670,6 +943,7 @@ export class ArcaneBoardEngine {
   private readonly handlePointerLeave = (): void => {
     this.hoveredSlotId = null;
     this.pointerDownSlotId = null;
+    this.parallaxTarget.set(0, 0);
     this.renderer.domElement.style.cursor = 'default';
   };
 
@@ -682,7 +956,7 @@ export class ArcaneBoardEngine {
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
     this.elapsedSeconds += dt;
 
-    // Adaptive DPR para sostener 60 FPS en dispositivos modestos
+    // Adaptive DPR para mantener 60 FPS en cualquier pantalla
     if (rawDt > 0.021 && this.currentDpr > 1.0) {
       this.slowFrameAccumulator += rawDt;
       if (this.slowFrameAccumulator > 1.2) {
@@ -694,21 +968,35 @@ export class ArcaneBoardEngine {
       this.slowFrameAccumulator = Math.max(0, this.slowFrameAccumulator - rawDt * 0.5);
     }
 
-    // Aura de turno y rotación de los cristales laterales
+    const comboFactor = Math.min(4, Math.max(0, this.activeCombo - 1));
+
+    // Aura de turno + sobrecarga de combo
     this.currentTurnColor.lerp(this.targetTurnColor, Math.min(1, dt * 6));
     this.rimGlowMaterial.color.copy(this.currentTurnColor);
     this.rimGlowMaterial.emissive.copy(this.currentTurnColor);
-    this.rimGlowMaterial.emissiveIntensity = 1.25 + Math.sin(this.elapsedSeconds * 3.4) * 0.28;
+    this.rimGlowMaterial.emissiveIntensity =
+      1.28 + comboFactor * 0.35 + Math.sin(this.elapsedSeconds * (3.4 + comboFactor * 1.4)) * 0.32;
+
+    // Cristales laterales con pulso de absorción de energía
+    this.leftOrbFlare = Math.max(0, this.leftOrbFlare - dt * 2.4);
+    this.rightOrbFlare = Math.max(0, this.rightOrbFlare - dt * 2.4);
 
     const bob = Math.sin(this.elapsedSeconds * 2.5) * 0.12;
-    this.leftOrbMesh.position.y = 0.65 + bob;
-    this.rightOrbMesh.position.y = 0.65 - bob;
-    this.leftOrbMesh.rotation.y += dt * (this.activeSide === 'LEFT' ? 2.1 : 0.45);
-    this.rightOrbMesh.rotation.y -= dt * (this.activeSide === 'RIGHT' ? 2.1 : 0.45);
-    this.leftOrbLight.intensity +=
-      ((this.activeSide === 'LEFT' ? 5.2 : 0.9) - this.leftOrbLight.intensity) * dt * 6;
-    this.rightOrbLight.intensity +=
-      ((this.activeSide === 'RIGHT' ? 5.2 : 0.9) - this.rightOrbLight.intensity) * dt * 6;
+    this.leftOrbMesh.position.y = 0.65 + bob + this.leftOrbFlare * 0.18;
+    this.rightOrbMesh.position.y = 0.65 - bob + this.rightOrbFlare * 0.18;
+    this.leftOrbMesh.scale.setScalar(1 + this.leftOrbFlare * 0.38);
+    this.rightOrbMesh.scale.setScalar(1 + this.rightOrbFlare * 0.38);
+    this.leftOrbMesh.rotation.y +=
+      dt * (this.activeSide === 'LEFT' ? 2.1 + comboFactor * 0.85 : 0.45);
+    this.rightOrbMesh.rotation.y -=
+      dt * (this.activeSide === 'RIGHT' ? 2.1 + comboFactor * 0.85 : 0.45);
+
+    const leftIntensity =
+      (this.activeSide === 'LEFT' ? 5.2 + comboFactor * 1.1 : 0.9) + this.leftOrbFlare * 5.0;
+    const rightIntensity =
+      (this.activeSide === 'RIGHT' ? 5.2 + comboFactor * 1.1 : 0.9) + this.rightOrbFlare * 5.0;
+    this.leftOrbLight.intensity += (leftIntensity - this.leftOrbLight.intensity) * dt * 8;
+    this.rightOrbLight.intensity += (rightIntensity - this.rightOrbLight.intensity) * dt * 8;
 
     // Físicas de resorte de los medallones
     for (let i = 0; i < this.tileRigs.length; i++) {
@@ -717,15 +1005,13 @@ export class ArcaneBoardEngine {
 
       if (rig.status === 'CAPTURED') {
         if (rig.captureProgress < 1) {
-          rig.captureProgress = Math.min(1, rig.captureProgress + dt * 2.1);
+          rig.captureProgress = Math.min(1, rig.captureProgress + dt * 2.2);
           const ease = 1 - Math.pow(1 - rig.captureProgress, 3);
-          rig.group.position.set(rig.baseX, 0.08 + ease * 1.15, rig.baseZ);
-          rig.group.rotation.y += dt * 7;
+          rig.group.position.set(rig.baseX, 0.08 + ease * 1.2, rig.baseZ);
+          rig.group.rotation.y += dt * 7.5;
           rig.group.rotation.z = Math.PI;
           rig.group.scale.setScalar(Math.max(0.001, 1 - ease));
-          if (rig.captureProgress >= 1) {
-            rig.group.visible = false;
-          }
+          if (rig.captureProgress >= 1) rig.group.visible = false;
         }
         const ringMat = rig.hoverRing.material;
         if (ringMat instanceof THREE.MeshBasicMaterial) ringMat.opacity = 0;
@@ -773,13 +1059,14 @@ export class ArcaneBoardEngine {
       }
     }
 
-    // Polvo arcano flotante
+    // Polvo arcano ascendente (se acelera en rachas de combo)
     const ambAttr = this.ambientPoints.geometry.getAttribute('position');
     if (ambAttr instanceof THREE.BufferAttribute) {
+      const riseSpeed = 0.16 + comboFactor * 0.12;
       for (let i = 0; i < this.ambientCount; i++) {
-        let y = ambAttr.getY(i) + dt * 0.16;
+        let y = ambAttr.getY(i) + dt * riseSpeed;
         if (y > 4.6) y = 0.25;
-        const x = ambAttr.getX(i) + Math.sin(this.elapsedSeconds + i) * dt * 0.05;
+        const x = ambAttr.getX(i) + Math.sin(this.elapsedSeconds + i) * dt * 0.06;
         ambAttr.setXY(i, x, y);
       }
       ambAttr.needsUpdate = true;
@@ -810,17 +1097,102 @@ export class ArcaneBoardEngine {
       if (dirty) burstAttr.needsUpdate = true;
     }
 
-    // Micro camera shake
+    // Ondas de choque expansivas
+    for (let i = 0; i < this.shockwavePool.length; i++) {
+      const ring = this.shockwavePool[i];
+      if (ring === undefined || ring.active === false) continue;
+      ring.life += dt;
+      if (ring.life >= ring.maxLife) {
+        ring.active = false;
+        ring.mesh.visible = false;
+      } else {
+        const t = ring.life / ring.maxLife;
+        const easeOut = 1 - Math.pow(1 - t, 3);
+        ring.mesh.scale.setScalar(0.35 + easeOut * (ring.maxScale - 0.35));
+        ring.material.opacity = (1 - t) * 0.88;
+      }
+    }
+
+    // Rayos arcanos conectando medallones y cristales
+    for (let i = 0; i < this.energyArcPool.length; i++) {
+      const arc = this.energyArcPool[i];
+      if (arc === undefined || arc.active === false) continue;
+      arc.life += dt;
+      if (arc.life >= arc.maxLife) {
+        arc.active = false;
+        arc.mainLine.visible = false;
+        arc.glowLine.visible = false;
+      } else {
+        const t = arc.life / arc.maxLife;
+        const fade = Math.sin((1 - t) * Math.PI * 0.5);
+        arc.mainMat.opacity = fade;
+        arc.glowMat.opacity = fade * 0.85;
+
+        const mainAttr = arc.mainLine.geometry.getAttribute('position');
+        const glowAttr = arc.glowLine.geometry.getAttribute('position');
+        if (mainAttr instanceof THREE.BufferAttribute && glowAttr instanceof THREE.BufferAttribute) {
+          for (let s = 0; s < ARC_SEGMENTS; s++) {
+            const u = s / (ARC_SEGMENTS - 1);
+            const env = Math.sin(u * Math.PI);
+            this.tempVec.lerpVectors(arc.start, arc.end, u);
+            const baseY = this.tempVec.y + env * arc.arcHeight;
+            const jx = (Math.random() - 0.5) * arc.jitter * env;
+            const jy = (Math.random() - 0.5) * arc.jitter * env;
+            const jz = (Math.random() - 0.5) * arc.jitter * env;
+            mainAttr.setXYZ(s, this.tempVec.x + jx, baseY + jy, this.tempVec.z + jz);
+            glowAttr.setXYZ(
+              s,
+              this.tempVec.x - jx * 1.35,
+              baseY + jy * 1.25 + 0.04,
+              this.tempVec.z - jz * 1.35
+            );
+          }
+          mainAttr.needsUpdate = true;
+          glowAttr.needsUpdate = true;
+        }
+      }
+    }
+
+    // Orbes de sifón volando al cristal del jugador activo
+    for (let i = 0; i < this.siphonOrbPool.length; i++) {
+      const orb = this.siphonOrbPool[i];
+      if (orb === undefined || orb.active === false) continue;
+      orb.life += dt;
+      if (orb.life >= orb.maxLife) {
+        orb.active = false;
+        orb.mesh.visible = false;
+        if (orb.end.x < 0) {
+          this.leftOrbFlare = 1;
+        } else {
+          this.rightOrbFlare = 1;
+        }
+        this.spawnBurst(orb.end.x, orb.end.y, orb.end.z, orb.color, 14);
+      } else {
+        const t = orb.life / orb.maxLife;
+        const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+        this.tempVec.lerpVectors(orb.start, orb.end, ease);
+        this.tempVec.y += Math.sin(ease * Math.PI) * orb.arcHeight;
+        orb.mesh.position.copy(this.tempVec);
+        orb.mesh.scale.setScalar(0.85 + Math.sin(t * Math.PI) * 0.55);
+      }
+    }
+
+    // Cámara: paralaje táctil + micro camera shake
+    this.parallaxCurrent.lerp(this.parallaxTarget, Math.min(1, dt * 6));
+    let shakeX = 0;
+    let shakeY = 0;
     if (this.cameraShakeIntensity > 0.001) {
       this.cameraShakeIntensity *= Math.exp(-12 * dt);
-      this.camera.position.set(
-        this.cameraBasePos.x + (Math.random() - 0.5) * this.cameraShakeIntensity,
-        this.cameraBasePos.y + (Math.random() - 0.5) * this.cameraShakeIntensity,
-        this.cameraBasePos.z
-      );
-    } else {
-      this.camera.position.copy(this.cameraBasePos);
+      shakeX = (Math.random() - 0.5) * this.cameraShakeIntensity;
+      shakeY = (Math.random() - 0.5) * this.cameraShakeIntensity;
     }
+
+    this.camera.position.set(
+      this.cameraBasePos.x + this.parallaxCurrent.x + shakeX,
+      this.cameraBasePos.y + shakeY,
+      this.cameraBasePos.z - this.parallaxCurrent.y
+    );
+    this.camera.lookAt(0, -0.1, 0.08);
 
     this.renderer.render(this.scene, this.camera);
   };
@@ -853,6 +1225,16 @@ export class ArcaneBoardEngine {
     dom.removeEventListener('pointerleave', this.handlePointerLeave);
 
     this.clearTileRigs();
+    for (const geo of this.sharedVfxGeos) geo.dispose();
+    this.sharedVfxGeos = [];
+
+    for (const ring of this.shockwavePool) ring.material.dispose();
+    for (const arc of this.energyArcPool) {
+      arc.mainMat.dispose();
+      arc.glowMat.dispose();
+    }
+    for (const orb of this.siphonOrbPool) orb.material.dispose();
+
     this.backTexture.dispose();
     this.tileRimMaterial.dispose();
     this.tileBackMaterial.dispose();

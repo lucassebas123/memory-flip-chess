@@ -11,12 +11,20 @@
     activeSide: TurnSide3D;
     leftColorHex: string;
     rightColorHex: string;
+    activeCombo?: number;
     canInteract: boolean;
     onTileClick: (slotId: number) => void;
   }
 
-  let { tiles, activeSide, leftColorHex, rightColorHex, canInteract, onTileClick }: Props =
-    $props();
+  let {
+    tiles,
+    activeSide,
+    leftColorHex,
+    rightColorHex,
+    activeCombo = 0,
+    canInteract,
+    onTileClick
+  }: Props = $props();
 
   let containerEl = $state<HTMLDivElement | null>(null);
   let engine = $state<ArcaneBoardEngine | null>(null);
@@ -54,6 +62,7 @@
         activeSide,
         leftColorHex,
         rightColorHex,
+        activeCombo,
         canInteract
       });
     }
