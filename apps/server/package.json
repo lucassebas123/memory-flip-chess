@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@memory-flip-chess/shared": "*",
-    "@supabase/supabase-js": "^2.46.1",
+    "@supabase/supabase-js": "^2.120.0",
     "partykit": "^0.0.111",
     "zod": "^4.6.7"
   },
