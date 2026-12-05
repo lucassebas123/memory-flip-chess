@@ -1,24 +1,23 @@
 -- ==============================================================================
--- MIGRACIÓN 0002: PROGRESIÓN (NIVELES 1..100 + RESETS) Y RANKINGS DIARIO/SEMANAL
--- Incluye protección anti-trampas para evitar edición directa de XP/Nivel desde
--- el cliente, liquidación idempotente de premios y bono x2 XP de 48 horas.
+-- MIGRACIÓN 0002 (IDEMPOTENTE Y CORREGIDA): PROGRESIÓN, RESETS Y RANKINGS
 -- ==============================================================================
 
--- 1. Columnas de progresión, prestigio y potenciadores temporales en profiles
 ALTER TABLE public.profiles
-    ADD COLUMN current_xp INTEGER NOT NULL DEFAULT 0 CHECK (current_xp >= 0),
-    ADD COLUMN level SMALLINT NOT NULL DEFAULT 1 CHECK (level >= 1 AND level <= 100),
-    ADD COLUMN reset_count SMALLINT NOT NULL DEFAULT 0 CHECK (reset_count >= 0),
-    ADD COLUMN xp_boost_multiplier NUMERIC(3,2) NOT NULL DEFAULT 1.00 CHECK (xp_boost_multiplier >= 1.00),
-    ADD COLUMN xp_boost_expires_at TIMESTAMPTZ,
-    ADD COLUMN active_badge VARCHAR(32),
-    ADD COLUMN badge_expires_at TIMESTAMPTZ;
+    ADD COLUMN IF NOT EXISTS current_xp INTEGER NOT NULL DEFAULT 0 CHECK (current_xp >= 0),
+    ADD COLUMN IF NOT EXISTS level SMALLINT NOT NULL DEFAULT 1 CHECK (level >= 1 AND level <= 100),
+    ADD COLUMN IF NOT EXISTS reset_count SMALLINT NOT NULL DEFAULT 0 CHECK (reset_count >= 0),
+    ADD COLUMN IF NOT EXISTS xp_boost_multiplier NUMERIC(3,2) NOT NULL DEFAULT 1.00 CHECK (xp_boost_multiplier >= 1.00),
+    ADD COLUMN IF NOT EXISTS xp_boost_expires_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS active_badge VARCHAR(32),
+    ADD COLUMN IF NOT EXISTS badge_expires_at TIMESTAMPTZ;
 
--- Trigger de protección: impide que el rol authenticated modifique XP, nivel, reset o Elo directamente
 CREATE OR REPLACE FUNCTION public.guard_profile_server_fields()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
 BEGIN
-    IF current_setting('role', true) = 'authenticated' THEN
+    IF current_user IN ('authenticated', 'anon') THEN
         NEW.current_xp := OLD.current_xp;
         NEW.level := OLD.level;
         NEW.reset_count := OLD.reset_count;
@@ -37,18 +36,29 @@ BEGIN
     NEW.updated_at := NOW();
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
+DROP TRIGGER IF EXISTS trg_guard_profile_server_fields ON public.profiles;
 CREATE TRIGGER trg_guard_profile_server_fields
     BEFORE UPDATE ON public.profiles
     FOR EACH ROW EXECUTE FUNCTION public.guard_profile_server_fields();
 
--- 2. Tabla de rankings exclusivamente Diario y Semanal (sin ranking anual)
-CREATE TYPE public.leaderboard_period AS ENUM ('DAILY', 'WEEKLY');
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_type t
+        JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE t.typname = 'leaderboard_period' AND n.nspname = 'public'
+    ) THEN
+        CREATE TYPE public.leaderboard_period AS ENUM ('DAILY', 'WEEKLY');
+    END IF;
+END
+$$;
 
-CREATE TABLE public.leaderboard_entries (
+CREATE TABLE IF NOT EXISTS public.leaderboard_entries (
     period_type public.leaderboard_period NOT NULL,
-    period_key VARCHAR(10) NOT NULL, -- 'YYYY-MM-DD' (Diario) o 'IYYY-Wxx' (Semanal ISO)
+    period_key VARCHAR(10) NOT NULL,
     user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
     ranking_points INTEGER NOT NULL DEFAULT 0 CHECK (ranking_points >= 0),
     matches_won INTEGER NOT NULL DEFAULT 0 CHECK (matches_won >= 0),
@@ -58,16 +68,16 @@ CREATE TABLE public.leaderboard_entries (
     PRIMARY KEY (period_type, period_key, user_id)
 );
 
-CREATE INDEX idx_leaderboard_top
+CREATE INDEX IF NOT EXISTS idx_leaderboard_top
     ON public.leaderboard_entries (period_type, period_key, ranking_points DESC, matches_won DESC, updated_at ASC);
 
 ALTER TABLE public.leaderboard_entries ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Leaderboards are readable by everyone" ON public.leaderboard_entries;
 CREATE POLICY "Leaderboards are readable by everyone"
     ON public.leaderboard_entries FOR SELECT USING (true);
 
--- 3. Historial idempotente de premios entregados al cerrar cada día o semana
-CREATE TABLE public.period_rewards_log (
+CREATE TABLE IF NOT EXISTS public.period_rewards_log (
     period_type public.leaderboard_period NOT NULL,
     period_key VARCHAR(10) NOT NULL,
     user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
@@ -82,10 +92,10 @@ CREATE TABLE public.period_rewards_log (
 
 ALTER TABLE public.period_rewards_log ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Period rewards log is readable by everyone" ON public.period_rewards_log;
 CREATE POLICY "Period rewards log is readable by everyone"
     ON public.period_rewards_log FOR SELECT USING (true);
 
--- 4. Función atómica autoritativa: aplica XP (con multiplicador vigente), sube nivel (tope 100) y suma RP
 CREATE OR REPLACE FUNCTION public.apply_match_rewards(
     p_user_id UUID,
     p_xp_base INTEGER,
@@ -99,7 +109,11 @@ RETURNS TABLE (
     final_xp_gained INTEGER,
     applied_multiplier NUMERIC(3,2),
     can_reset BOOLEAN
-) AS $$
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
 DECLARE
     v_level SMALLINT;
     v_xp INTEGER;
@@ -110,7 +124,6 @@ DECLARE
     v_daily_key VARCHAR(10);
     v_weekly_key VARCHAR(10);
 BEGIN
-    -- Claves de período calculadas en huso horario de Argentina (UTC-3)
     v_daily_key := TO_CHAR(NOW() AT TIME ZONE 'America/Argentina/Buenos_Aires', 'YYYY-MM-DD');
     v_weekly_key := TO_CHAR(NOW() AT TIME ZONE 'America/Argentina/Buenos_Aires', 'IYYY-"W"IW');
 
@@ -122,7 +135,6 @@ BEGIN
         RAISE EXCEPTION 'Profile not found for user %', p_user_id;
     END IF;
 
-    -- El multiplicador solo aplica si no está vencido y no es un premio directo de liquidación
     IF p_ignore_boost OR v_expires IS NULL OR v_expires <= NOW() THEN
         v_mult := 1.00;
     END IF;
@@ -130,7 +142,6 @@ BEGIN
     v_final_xp := ROUND(p_xp_base * v_mult);
     v_xp := v_xp + v_final_xp;
 
-    -- Curva de progresión: 100 + (nivel - 1) * 15 con tope estricto en Nivel 100
     WHILE v_level < 100 LOOP
         v_xp_needed := 100 + (v_level - 1) * 15;
         EXIT WHEN v_xp < v_xp_needed;
@@ -152,7 +163,6 @@ BEGIN
         updated_at = NOW()
     WHERE id = p_user_id;
 
-    -- Los RP JAMÁS se multiplican por el bono de XP para mantener competencia justa
     IF p_rp_gained > 0 THEN
         INSERT INTO public.leaderboard_entries (period_type, period_key, user_id, ranking_points, matches_won, matches_played)
         VALUES
@@ -167,15 +177,17 @@ BEGIN
 
     RETURN QUERY SELECT v_level, v_xp, v_final_xp, v_mult, (v_level = 100);
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
--- Solo el servidor autoritativo (service_role) puede acreditar XP y RP
 REVOKE ALL ON FUNCTION public.apply_match_rewards(UUID, INTEGER, INTEGER, BOOLEAN, BOOLEAN) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.apply_match_rewards(UUID, INTEGER, INTEGER, BOOLEAN, BOOLEAN) TO service_role;
 
--- 5. Función RPC segura para ejecutar la Ceremonia de Reset (usa auth.uid() sin parámetros)
 CREATE OR REPLACE FUNCTION public.trigger_player_reset()
-RETURNS TABLE (new_reset_count SMALLINT, new_level SMALLINT) AS $$
+RETURNS TABLE (new_reset_count SMALLINT, new_level SMALLINT)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
 DECLARE
     v_uid UUID := auth.uid();
     v_reset SMALLINT;
@@ -198,16 +210,20 @@ BEGIN
 
     RETURN QUERY SELECT v_reset, 1::SMALLINT;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
+REVOKE ALL ON FUNCTION public.trigger_player_reset() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.trigger_player_reset() TO authenticated;
 
--- 6. Liquidación idempotente de un período cerrado (Diario o Semanal)
 CREATE OR REPLACE FUNCTION public.settle_leaderboard_period(
     p_period_type public.leaderboard_period,
     p_period_key VARCHAR(10)
 )
-RETURNS INTEGER AS $$
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
 DECLARE
     rec RECORD;
     v_xp_bonus INTEGER;
@@ -296,11 +312,17 @@ BEGIN
 
     RETURN v_processed;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
--- 7. RPC de respaldo para liquidar automáticamente el día anterior y la semana anterior
+REVOKE ALL ON FUNCTION public.settle_leaderboard_period(public.leaderboard_period, VARCHAR) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.settle_leaderboard_period(public.leaderboard_period, VARCHAR) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.settle_previous_periods()
-RETURNS JSONB AS $$
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
 DECLARE
     v_yesterday_key VARCHAR(10);
     v_last_week_key VARCHAR(10);
@@ -320,7 +342,7 @@ BEGIN
         'weeklyProcessed', v_weekly_count
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
--- Seguro para invocar tanto desde Cron (service_role) como en respaldo On-Login (authenticated)
+REVOKE ALL ON FUNCTION public.settle_previous_periods() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.settle_previous_periods() TO service_role, authenticated;
