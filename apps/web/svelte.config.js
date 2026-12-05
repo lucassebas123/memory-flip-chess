@@ -1,15 +1,14 @@
-// Configuración principal de SvelteKit.
-// Usa adapter-auto para detectar automáticamente Cloudflare Pages o Vercel al desplegar.
-import adapter from '@sveltejs/adapter-auto';
+import adapter from '@sveltejs/adapter-vercel';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
-  // Preprocesa TypeScript y PostCSS/Tailwind dentro de los componentes .svelte
-  preprocess: vitePreprocess(),
-  kit: {
-    adapter: adapter()
-  }
+	preprocess: vitePreprocess(),
+	kit: {
+		adapter: adapter({
+			runtime: 'nodejs22.x'
+		})
+	}
 };
 
 export default config;
