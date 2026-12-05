@@ -11,7 +11,13 @@
     activeSide: TurnSide3D;
     leftColorHex: string;
     rightColorHex: string;
+    leftName: string;
+    rightName: string;
+    leftResetCount: number;
+    rightResetCount: number;
     activeCombo?: number;
+    isFinished?: boolean;
+    winnerSide?: TurnSide3D | null;
     canInteract: boolean;
     onTileClick: (slotId: number) => void;
   }
@@ -21,7 +27,13 @@
     activeSide,
     leftColorHex,
     rightColorHex,
+    leftName,
+    rightName,
+    leftResetCount,
+    rightResetCount,
     activeCombo = 0,
+    isFinished = false,
+    winnerSide = null,
     canInteract,
     onTileClick
   }: Props = $props();
@@ -62,7 +74,13 @@
         activeSide,
         leftColorHex,
         rightColorHex,
+        leftName,
+        rightName,
+        leftResetCount,
+        rightResetCount,
         activeCombo,
+        isFinished,
+        winnerSide,
         canInteract
       });
     }

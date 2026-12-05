@@ -161,6 +161,15 @@
   const isLowTime = $derived(showTimer && remainingSeconds !== null && remainingSeconds <= 1.8);
   const maxCols = $derived(gameState.boardSize === 54 ? 9 : 8);
   const isRubyActive = $derived((activePlayer?.resetCount ?? 0) === 7);
+  const isFinished = $derived(gameState.phase === "FINISHED");
+  const winnerSide = $derived.by<"LEFT" | "RIGHT" | null>(() => {
+    if (gameState.phase !== "FINISHED") return null;
+    const l = leftPlayer?.capturedPairs.length ?? 0;
+    const r = rightPlayer?.capturedPairs.length ?? 0;
+    if (l > r) return "LEFT";
+    if (r > l) return "RIGHT";
+    return null;
+  });
 </script>
 
 <div class="w-full space-y-3">
@@ -288,7 +297,13 @@
           activeSide={gameState.activeSide}
           leftColorHex={leftPres.resetTier.primaryHex}
           rightColorHex={rightPres.resetTier.primaryHex}
+          leftName={leftPlayer?.username ?? "P1"}
+          rightName={rightPlayer?.username ?? "P2"}
+          leftResetCount={leftPlayer?.resetCount ?? 0}
+          rightResetCount={rightPlayer?.resetCount ?? 0}
           {activeCombo}
+          {isFinished}
+          {winnerSide}
           canInteract={canFlipNow}
           onTileClick={onFlipTile}
         />
