@@ -1,0 +1,22 @@
+{
+  // Configuración de Cloudflare Workers + Durable Objects (SQLite en plan gratuito)
+  "name": "memory-flip-chess-server",
+  "main": "src/room.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        // El binding "Main" expone automáticamente /parties/main/:room para PartySocket
+        "name": "Main",
+        "class_name": "MemoryRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MemoryRoom"]
+    }
+  ]
+}

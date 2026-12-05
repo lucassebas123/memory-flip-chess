@@ -1,10 +1,12 @@
 // ==============================================================================
-// SERVIDOR AUTORITATIVO DE SALA EN TIEMPO REAL (PARTYKIT EDGE + SUPABASE)
-// Mantiene Zero-Leak, Rate Limiting, relojes autoritativos, persistencia al
-// finalizar partidas online y endpoint HTTP protegido para cron de rankings.
+// SERVIDOR AUTORITATIVO DE SALA EN TIEMPO REAL (PARTYSERVER / CLOUDFLARE EDGE)
+// Cada sala corre aislada en un Durable Object manteniendo el tablero real en
+// memoria privada (Política Zero-Leak), validando payloads con Zod, aplicando
+// Rate Limiting y persistiendo resultados y Elo en Supabase al finalizar.
 // ==============================================================================
 
-import type * as Party from 'partykit/server';
+import { routePartykitRequest, Server } from 'partyserver';
+import type { Connection, WSMessage } from 'partyserver';
 import {
   createInitialRoomState,
   DEFAULT_DECK_ID,
@@ -35,13 +37,22 @@ import {
   type ServerEnvConfig
 } from './persistence';
 
+/** Variables y bindings inyectados por Cloudflare Workers en el entorno */
+export interface WorkerEnv extends ServerEnvConfig {
+  Main: DurableObjectNamespace;
+}
+
+/** Metadatos en memoria asociados a cada conexión WebSocket activa */
 interface ConnectionMeta {
   side: PlayerSide | null;
   userId: string | null;
 }
 
-export default class MemoryRoom implements Party.Server {
-  private gameState: InternalGameState;
+export class MemoryRoom extends Server<WorkerEnv> {
+  // Desactivamos hibernación durante partidas activas para mantener relojes exactos
+  static options = { hibernate: false };
+
+  private gameState: InternalGameState | null = null;
   private readonly connections = new Map<string, ConnectionMeta>();
   private readonly sideToConnectionId = new Map<PlayerSide, string>();
   private readonly rematchVotes = new Set<PlayerSide>();
@@ -52,118 +63,143 @@ export default class MemoryRoom implements Party.Server {
   private turnTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(readonly room: Party.Room) {
-    this.gameState = createInitialRoomState({
-      roomId: room.id,
-      mode: 'CLASSIC',
-      boardSize: 52,
-      deckId: DEFAULT_DECK_ID
-    });
+  /** Inicializa el estado de la sala con el código asignado por PartyServer */
+  public override onStart(): void {
+    this.ensureGameState();
+  }
+
+  /** Garantiza que el estado de la sala exista antes de procesar eventos */
+  private ensureGameState(): InternalGameState {
+    if (this.gameState === null) {
+      this.gameState = createInitialRoomState({
+        roomId: this.name,
+        mode: 'CLASSIC',
+        boardSize: 52,
+        deckId: DEFAULT_DECK_ID
+      });
+    }
+    return this.gameState;
   }
 
   /**
-   * Endpoint HTTP para diagnóstico y disparo programado (Cron) de liquidación
-   * de rankings Diario/Semanal mediante cabecera `Authorization: Bearer <CRON_SECRET>`.
+   * Endpoint HTTP para verificación de salud y liquidación programada (Cron)
+   * de rankings Diario/Semanal mediante `Authorization: Bearer <CRON_SECRET>`.
    */
-  public async onRequest(req: Party.Request): Promise<Response> {
-    const url = new URL(req.url);
+  public override async onRequest(request: Request): Promise<Response> {
+    const state = this.ensureGameState();
+    const url = new URL(request.url);
+    const corsHeaders = {
+      'content-type': 'application/json',
+      'access-control-allow-origin': '*'
+    };
 
-    if (req.method === 'POST' && url.searchParams.get('action') === 'settle') {
-      const env = this.getServerEnv();
-      const authHeader = req.headers.get('authorization') ?? '';
-      if (!env.CRON_SECRET || authHeader !== `Bearer ${env.CRON_SECRET}`) {
+    if (request.method === 'POST' && url.searchParams.get('action') === 'settle') {
+      const envConfig = this.getServerEnv();
+      const authHeader = request.headers.get('authorization') ?? '';
+      const expectedHeader = envConfig.CRON_SECRET ? `Bearer ${envConfig.CRON_SECRET}` : '';
+
+      if (expectedHeader.length === 0 || Object.is(authHeader, expectedHeader) === false) {
         return new Response(JSON.stringify({ error: 'Unauthorized' }), {
           status: 401,
-          headers: { 'content-type': 'application/json' }
+          headers: corsHeaders
         });
       }
 
       try {
-        const settlement = await triggerPeriodSettlement(env);
+        const settlement = await triggerPeriodSettlement(envConfig);
         return new Response(JSON.stringify(settlement), {
           status: 200,
-          headers: { 'content-type': 'application/json' }
+          headers: corsHeaders
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Settlement error';
         return new Response(JSON.stringify({ error: message }), {
           status: 500,
-          headers: { 'content-type': 'application/json' }
+          headers: corsHeaders
         });
       }
     }
 
     return new Response(
       JSON.stringify({
-        roomId: this.room.id,
-        phase: this.gameState.phase,
+        roomId: this.name,
+        phase: state.phase,
         playersConnected: this.connections.size
       }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
+      { status: 200, headers: corsHeaders }
     );
   }
 
-  public onConnect(conn: Party.Connection): void {
+  /** Registra una conexión entrante y le envía el estado sanitizado actual */
+  public override onConnect(conn: Connection): void {
+    const state = this.ensureGameState();
     this.connections.set(conn.id, { side: null, userId: null });
     this.sendToConnection(conn, {
       type: 'ROOM_SYNC',
-      state: sanitizeGameStateForClient(this.gameState),
+      state: sanitizeGameStateForClient(state),
       yourSide: null,
       serverTimestamp: Date.now()
     });
   }
 
-  public onMessage(rawMessage: string | ArrayBuffer, sender: Party.Connection): void {
-    if (typeof rawMessage !== 'string') return;
+  /**
+   * Procesa mensajes WebSocket entrantes.
+   * Nota de PartyServer: la firma recibe primero `sender` y luego `rawMessage`.
+   */
+  public override onMessage(sender: Connection, rawMessage: WSMessage): void {
+    this.ensureGameState();
+    if (typeof rawMessage === 'string') {
+      if (this.rateLimiter.allow(sender.id) === false) {
+        this.sendError(sender, 'RATE_LIMITED', 'Too many requests per second');
+        return;
+      }
 
-    if (!this.rateLimiter.allow(sender.id)) {
-      this.sendError(sender, 'RATE_LIMITED', 'Too many requests per second');
-      return;
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawMessage);
+      } catch {
+        this.sendError(sender, 'INVALID_PAYLOAD', 'Malformed JSON payload');
+        return;
+      }
+
+      const validation = parseClientMessage(parsedJson);
+      if (validation.success === false) {
+        this.sendError(sender, 'INVALID_PAYLOAD', 'Message does not match protocol schema');
+        return;
+      }
+
+      this.dispatchMessage(validation.data, sender);
     }
-
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(rawMessage);
-    } catch {
-      this.sendError(sender, 'INVALID_PAYLOAD', 'Malformed JSON payload');
-      return;
-    }
-
-    const validation = parseClientMessage(parsedJson);
-    if (!validation.success) {
-      this.sendError(sender, 'INVALID_PAYLOAD', 'Message does not match protocol schema');
-      return;
-    }
-
-    this.dispatchMessage(validation.data, sender);
   }
 
-  public onClose(conn: Party.Connection): void {
+  /** Gestiona desconexiones: libera asiento en Lobby o activa pausa de 30s */
+  public override onClose(conn: Connection): void {
+    const state = this.ensureGameState();
     this.rateLimiter.release(conn.id);
     const meta = this.connections.get(conn.id);
     this.connections.delete(conn.id);
 
-    if (!meta || !meta.side) return;
+    if (meta === undefined || meta.side === null) return;
     const side = meta.side;
 
-    if (this.sideToConnectionId.get(side) !== conn.id) return;
+    if (Object.is(this.sideToConnectionId.get(side), conn.id) === false) return;
     this.sideToConnectionId.delete(side);
 
-    if (this.gameState.phase === 'LOBBY') {
+    if (state.phase === 'LOBBY') {
       this.gameState = {
-        ...this.gameState,
-        players: { ...this.gameState.players, [side]: null }
+        ...state,
+        players: { ...state.players, [side]: null }
       };
       this.broadcastRoomSync();
       return;
     }
 
-    if (this.gameState.phase === 'FINISHED') {
-      const player = this.gameState.players[side];
-      if (player) {
+    if (state.phase === 'FINISHED') {
+      const player = state.players[side];
+      if (player !== null) {
         this.gameState = {
-          ...this.gameState,
-          players: { ...this.gameState.players, [side]: { ...player, isConnected: false } }
+          ...state,
+          players: { ...state.players, [side]: { ...player, isConnected: false } }
         };
       }
       this.rematchVotes.delete(side);
@@ -172,7 +208,7 @@ export default class MemoryRoom implements Party.Server {
     }
 
     this.clearTurnTimer();
-    const result = handlePlayerDisconnect(this.gameState, side, Date.now());
+    const result = handlePlayerDisconnect(state, side, Date.now());
     if (result.accepted) {
       this.gameState = result.state;
       this.scheduleDisconnectForfeitTimer();
@@ -181,15 +217,14 @@ export default class MemoryRoom implements Party.Server {
   }
 
   private getServerEnv(): ServerEnvConfig {
-    const rawEnv = this.room.env as Record<string, string | undefined>;
     return {
-      SUPABASE_URL: rawEnv.SUPABASE_URL,
-      SUPABASE_SERVICE_ROLE_KEY: rawEnv.SUPABASE_SERVICE_ROLE_KEY,
-      CRON_SECRET: rawEnv.CRON_SECRET
+      SUPABASE_URL: this.env.SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: this.env.SUPABASE_SERVICE_ROLE_KEY,
+      CRON_SECRET: this.env.CRON_SECRET
     };
   }
 
-  private dispatchMessage(message: ClientMessage, sender: Party.Connection): void {
+  private dispatchMessage(message: ClientMessage, sender: Connection): void {
     switch (message.type) {
       case 'PING':
         this.sendToConnection(sender, {
@@ -218,22 +253,24 @@ export default class MemoryRoom implements Party.Server {
 
   private handleJoinRoom(
     msg: Extract<ClientMessage, { type: 'JOIN_ROOM' }>,
-    sender: Party.Connection
+    sender: Connection
   ): void {
+    const state = this.ensureGameState();
     const existingMeta = this.connections.get(sender.id);
-    if (existingMeta?.side) {
+    if (existingMeta !== undefined && existingMeta.side !== null) {
       this.broadcastRoomSync();
       return;
     }
 
-    if (msg.userId) {
+    // Reconexión legítima del mismo UUID dentro de la ventana de gracia
+    if (msg.userId !== null) {
       for (const side of ['LEFT', 'RIGHT'] as const) {
-        const seated = this.gameState.players[side];
-        if (seated && seated.userId === msg.userId && !seated.isConnected) {
+        const seated = state.players[side];
+        if (seated !== null && seated.userId === msg.userId && seated.isConnected === false) {
           this.connections.set(sender.id, { side, userId: msg.userId });
           this.sideToConnectionId.set(side, sender.id);
 
-          const resumed = handlePlayerReconnect(this.gameState, side, Date.now());
+          const resumed = handlePlayerReconnect(state, side, Date.now());
           if (resumed.accepted) {
             this.gameState = resumed.state;
             this.clearDisconnectTimer();
@@ -245,11 +282,11 @@ export default class MemoryRoom implements Party.Server {
       }
     }
 
-    if (this.gameState.phase !== 'LOBBY') {
+    if (Object.is(state.phase, 'LOBBY') === false) {
       this.sendError(sender, 'ROOM_FULL', 'Match already in progress; joined as spectator');
       this.sendToConnection(sender, {
         type: 'ROOM_SYNC',
-        state: sanitizeGameStateForClient(this.gameState),
+        state: sanitizeGameStateForClient(state),
         yourSide: null,
         serverTimestamp: Date.now()
       });
@@ -257,19 +294,19 @@ export default class MemoryRoom implements Party.Server {
     }
 
     let assignedSide: PlayerSide | null = null;
-    if (msg.preferredSide && this.gameState.players[msg.preferredSide] === null) {
+    if (msg.preferredSide !== undefined && state.players[msg.preferredSide] === null) {
       assignedSide = msg.preferredSide;
-    } else if (this.gameState.players.LEFT === null) {
+    } else if (state.players.LEFT === null) {
       assignedSide = 'LEFT';
-    } else if (this.gameState.players.RIGHT === null) {
+    } else if (state.players.RIGHT === null) {
       assignedSide = 'RIGHT';
     }
 
-    if (!assignedSide) {
+    if (assignedSide === null) {
       this.sendError(sender, 'ROOM_FULL', 'Both seats are occupied');
       this.sendToConnection(sender, {
         type: 'ROOM_SYNC',
-        state: sanitizeGameStateForClient(this.gameState),
+        state: sanitizeGameStateForClient(state),
         yourSide: null,
         serverTimestamp: Date.now()
       });
@@ -298,8 +335,8 @@ export default class MemoryRoom implements Party.Server {
     this.sideToConnectionId.set(assignedSide, sender.id);
 
     this.gameState = {
-      ...this.gameState,
-      players: { ...this.gameState.players, [assignedSide]: newSlot }
+      ...state,
+      players: { ...state.players, [assignedSide]: newSlot }
     };
 
     this.broadcastRoomSync();
@@ -307,24 +344,27 @@ export default class MemoryRoom implements Party.Server {
 
   private handleConfigureRoom(
     msg: Extract<ClientMessage, { type: 'CONFIGURE_ROOM' }>,
-    sender: Party.Connection
+    sender: Connection
   ): void {
+    const state = this.ensureGameState();
     const meta = this.connections.get(sender.id);
-    if (!meta?.side || this.gameState.phase !== 'LOBBY') return;
+    if (meta === undefined || meta.side === null || Object.is(state.phase, 'LOBBY') === false) {
+      return;
+    }
 
     const safeMode = msg.mode === 'BOT' ? 'CLASSIC' : msg.mode;
     const resetReady = (slot: PlayerSlot | null): PlayerSlot | null =>
-      slot ? { ...slot, isReady: false } : null;
+      slot !== null ? { ...slot, isReady: false } : null;
 
     this.gameState = {
-      ...this.gameState,
+      ...state,
       mode: safeMode,
       boardSize: msg.boardSize,
       totalPairs: msg.boardSize / 2,
       deckId: msg.deckId || DEFAULT_DECK_ID,
       players: {
-        LEFT: resetReady(this.gameState.players.LEFT),
-        RIGHT: resetReady(this.gameState.players.RIGHT)
+        LEFT: resetReady(state.players.LEFT),
+        RIGHT: resetReady(state.players.RIGHT)
       }
     };
 
@@ -333,23 +373,34 @@ export default class MemoryRoom implements Party.Server {
 
   private handleSetReady(
     msg: Extract<ClientMessage, { type: 'SET_READY' }>,
-    sender: Party.Connection
+    sender: Connection
   ): void {
+    const state = this.ensureGameState();
     const meta = this.connections.get(sender.id);
-    if (!meta?.side || this.gameState.phase !== 'LOBBY') return;
+    if (meta === undefined || meta.side === null || Object.is(state.phase, 'LOBBY') === false) {
+      return;
+    }
 
-    const slot = this.gameState.players[meta.side];
-    if (!slot) return;
+    const slot = state.players[meta.side];
+    if (slot === null) return;
 
-    this.gameState = {
-      ...this.gameState,
-      players: { ...this.gameState.players, [meta.side]: { ...slot, isReady: msg.isReady } }
+    const updatedState: InternalGameState = {
+      ...state,
+      players: { ...state.players, [meta.side]: { ...slot, isReady: msg.isReady } }
     };
+    this.gameState = updatedState;
 
-    const left = this.gameState.players.LEFT;
-    const right = this.gameState.players.RIGHT;
-    if (left && right && left.isConnected && right.isConnected && left.isReady && right.isReady) {
-      const started = startMatch(this.gameState, Date.now());
+    const left = updatedState.players.LEFT;
+    const right = updatedState.players.RIGHT;
+    if (
+      left !== null &&
+      right !== null &&
+      left.isConnected &&
+      right.isConnected &&
+      left.isReady &&
+      right.isReady
+    ) {
+      const started = startMatch(updatedState, Date.now());
       if (started.accepted) {
         this.rematchVotes.clear();
         this.hasPersistedCurrentMatch = false;
@@ -361,20 +412,21 @@ export default class MemoryRoom implements Party.Server {
     this.broadcastRoomSync();
   }
 
-  private handleFlipTileMessage(slotId: number, sender: Party.Connection): void {
+  private handleFlipTileMessage(slotId: number, sender: Connection): void {
+    const state = this.ensureGameState();
     const meta = this.connections.get(sender.id);
-    if (!meta?.side) {
+    if (meta === undefined || meta.side === null) {
       this.sendError(sender, 'NOT_YOUR_TURN', 'Spectators cannot interact with the board');
       return;
     }
 
-    if (this.gameState.activeSide !== meta.side) {
+    if (Object.is(state.activeSide, meta.side) === false) {
       this.sendError(sender, 'NOT_YOUR_TURN', 'Wait for your turn');
       return;
     }
 
-    const result = handleFlipTile(this.gameState, meta.side, slotId, Date.now());
-    if (!result.accepted) {
+    const result = handleFlipTile(state, meta.side, slotId, Date.now());
+    if (result.accepted === false) {
       this.sendError(sender, 'INVALID_MOVE', result.errorReason ?? 'Move rejected');
       return;
     }
@@ -382,23 +434,28 @@ export default class MemoryRoom implements Party.Server {
     this.commitEngineTransition(result.state, result.effects);
   }
 
-  private handleRequestRematch(sender: Party.Connection): void {
+  private handleRequestRematch(sender: Connection): void {
+    const state = this.ensureGameState();
     const meta = this.connections.get(sender.id);
-    if (!meta?.side || this.gameState.phase !== 'FINISHED') return;
+    if (meta === undefined || meta.side === null || Object.is(state.phase, 'FINISHED') === false) {
+      return;
+    }
 
     this.rematchVotes.add(meta.side);
-    const left = this.gameState.players.LEFT;
-    const right = this.gameState.players.RIGHT;
+    const left = state.players.LEFT;
+    const right = state.players.RIGHT;
     if (
-      left?.isConnected &&
-      right?.isConnected &&
+      left !== null &&
+      right !== null &&
+      left.isConnected &&
+      right.isConnected &&
       this.rematchVotes.has('LEFT') &&
       this.rematchVotes.has('RIGHT')
     ) {
       this.rematchVotes.clear();
       this.hasPersistedCurrentMatch = false;
-      const nextStarter: PlayerSide = this.gameState.activeSide === 'LEFT' ? 'RIGHT' : 'LEFT';
-      const restarted = startMatch(this.gameState, Date.now(), {
+      const nextStarter: PlayerSide = state.activeSide === 'LEFT' ? 'RIGHT' : 'LEFT';
+      const restarted = startMatch(state, Date.now(), {
         forcedStartingSide: nextStarter
       });
       if (restarted.accepted) {
@@ -413,15 +470,14 @@ export default class MemoryRoom implements Party.Server {
     this.gameState = nextState;
     this.syncTimersWithCurrentPhase();
 
-    // Persistir de forma asíncrona en Supabase únicamente al concluir la partida
-    if (this.gameState.phase === 'FINISHED' && !this.hasPersistedCurrentMatch) {
+    if (nextState.phase === 'FINISHED' && this.hasPersistedCurrentMatch === false) {
       this.hasPersistedCurrentMatch = true;
-      void persistCompletedOnlineMatch(this.gameState, this.getServerEnv()).catch(() => {
-        // Evitar que un error de red en persistencia interrumpa la sala activa
+      void persistCompletedOnlineMatch(nextState, this.getServerEnv()).catch(() => {
+        // Evitar que un fallo externo de red interrumpa la sesión de la sala
       });
     }
 
-    const sanitized = sanitizeGameStateForClient(this.gameState);
+    const sanitized = sanitizeGameStateForClient(nextState);
     const now = Date.now();
 
     if (effects.length === 0) {
@@ -436,26 +492,29 @@ export default class MemoryRoom implements Party.Server {
         state: sanitized,
         serverTimestamp: now
       };
-      this.room.broadcast(JSON.stringify(payload));
+      this.broadcast(JSON.stringify(payload));
     }
   }
 
   private syncTimersWithCurrentPhase(): void {
+    const state = this.ensureGameState();
     this.clearMemorizationTimer();
     this.clearTurnTimer();
 
-    if (this.gameState.phase === 'FINISHED' || this.gameState.phase === 'LOBBY') {
+    if (state.phase === 'FINISHED' || state.phase === 'LOBBY') {
       this.clearDisconnectTimer();
       return;
     }
 
-    if (this.gameState.phase === 'LOCKED_MEMORIZATION') {
-      const delayMs = this.gameState.memorizationUnlockAt
-        ? Math.max(100, this.gameState.memorizationUnlockAt - Date.now())
-        : MEMORIZATION_LOCK_MS;
+    if (state.phase === 'LOCKED_MEMORIZATION') {
+      const delayMs =
+        state.memorizationUnlockAt !== null
+          ? Math.max(100, state.memorizationUnlockAt - Date.now())
+          : MEMORIZATION_LOCK_MS;
 
       this.memorizationTimer = setTimeout(() => {
-        const resolved = resolveMemorizationLock(this.gameState, Date.now());
+        const current = this.ensureGameState();
+        const resolved = resolveMemorizationLock(current, Date.now());
         if (resolved.accepted) {
           this.commitEngineTransition(resolved.state, resolved.effects);
         }
@@ -464,13 +523,13 @@ export default class MemoryRoom implements Party.Server {
     }
 
     if (
-      this.gameState.turnDeadlineAt !== null &&
-      (this.gameState.phase === 'WAITING_FIRST_FLIP' ||
-        this.gameState.phase === 'WAITING_SECOND_FLIP')
+      state.turnDeadlineAt !== null &&
+      (state.phase === 'WAITING_FIRST_FLIP' || state.phase === 'WAITING_SECOND_FLIP')
     ) {
-      const delayMs = Math.max(50, this.gameState.turnDeadlineAt - Date.now());
+      const delayMs = Math.max(50, state.turnDeadlineAt - Date.now());
       this.turnTimer = setTimeout(() => {
-        const timedOut = handleTurnTimeout(this.gameState, Date.now());
+        const current = this.ensureGameState();
+        const timedOut = handleTurnTimeout(current, Date.now());
         if (timedOut.accepted) {
           this.commitEngineTransition(timedOut.state, timedOut.effects);
         }
@@ -479,13 +538,16 @@ export default class MemoryRoom implements Party.Server {
   }
 
   private scheduleDisconnectForfeitTimer(): void {
+    const state = this.ensureGameState();
     this.clearDisconnectTimer();
-    const delayMs = this.gameState.disconnectDeadlineAt
-      ? Math.max(500, this.gameState.disconnectDeadlineAt - Date.now())
-      : DISCONNECT_GRACE_PERIOD_MS;
+    const delayMs =
+      state.disconnectDeadlineAt !== null
+        ? Math.max(500, state.disconnectDeadlineAt - Date.now())
+        : DISCONNECT_GRACE_PERIOD_MS;
 
     this.disconnectTimer = setTimeout(() => {
-      const forfeited = resolveDisconnectForfeit(this.gameState, Date.now());
+      const current = this.ensureGameState();
+      const forfeited = resolveDisconnectForfeit(current, Date.now());
       if (forfeited.accepted) {
         this.commitEngineTransition(forfeited.state, forfeited.effects);
       }
@@ -493,30 +555,31 @@ export default class MemoryRoom implements Party.Server {
   }
 
   private clearMemorizationTimer(): void {
-    if (this.memorizationTimer) {
+    if (this.memorizationTimer !== null) {
       clearTimeout(this.memorizationTimer);
       this.memorizationTimer = null;
     }
   }
 
   private clearTurnTimer(): void {
-    if (this.turnTimer) {
+    if (this.turnTimer !== null) {
       clearTimeout(this.turnTimer);
       this.turnTimer = null;
     }
   }
 
   private clearDisconnectTimer(): void {
-    if (this.disconnectTimer) {
+    if (this.disconnectTimer !== null) {
       clearTimeout(this.disconnectTimer);
       this.disconnectTimer = null;
     }
   }
 
   private broadcastRoomSync(): void {
-    const sanitized = sanitizeGameStateForClient(this.gameState);
+    const state = this.ensureGameState();
+    const sanitized = sanitizeGameStateForClient(state);
     const now = Date.now();
-    for (const conn of this.room.getConnections()) {
+    for (const conn of this.getConnections()) {
       const meta = this.connections.get(conn.id);
       this.sendToConnection(conn, {
         type: 'ROOM_SYNC',
@@ -527,15 +590,24 @@ export default class MemoryRoom implements Party.Server {
     }
   }
 
-  private sendToConnection(conn: Party.Connection, message: ServerMessage): void {
+  private sendToConnection(conn: Connection, message: ServerMessage): void {
     conn.send(JSON.stringify(message));
   }
 
   private sendError(
-    conn: Party.Connection,
+    conn: Connection,
     code: Extract<ServerMessage, { type: 'ERROR' }>['code'],
     message: string
   ): void {
     this.sendToConnection(conn, { type: 'ERROR', code, message });
   }
 }
+
+/** Punto de entrada HTTP/WebSocket del Cloudflare Worker que enruta /parties/main/:room */
+export default {
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    const routed = await routePartykitRequest(request, env);
+    if (routed !== null) return routed;
+    return new Response('Memory Flip Chess Edge Server Running', { status: 200 });
+  }
+} satisfies ExportedHandler<WorkerEnv>;
